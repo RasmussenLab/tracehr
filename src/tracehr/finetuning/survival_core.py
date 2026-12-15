@@ -74,7 +74,8 @@ def concordance(durations: np.ndarray, events: np.ndarray, risk: np.ndarray) -> 
 
     concordant, tied, comparable = _concordance_counts(durations, events.astype(bool), risk)
     if comparable == 0:
-        print("  [survival] WARNING: no admissible pairs for the C-index "
+        # The form of training.runtime.warn, which this module does not import (torch)
+        print("WARNING [survival] no admissible pairs for the C-index "
               f"({int(events.sum())} events in {len(events)} rows); reporting it as "
               f"undefined (NaN).")
         return float("nan")
@@ -200,7 +201,7 @@ def detect_survival_task(df, event_col: str, duration_col: str,
         # to_signed_labels feeds XGBoost cannot represent it, because +0.0 and -0.0 are
         # indistinguishable under every comparison, so the two XGBoost arms read it as
         # censored while CoxPH keeps it. One patient, two labels, different arms.
-        print(f"[survival] WARNING: {n_zero} patients have duration 0 (the event or the "
+        print(f"WARNING [survival] {n_zero} patients have duration 0 (the event or the "
               f"censoring falls on the anchor). Censored ones carry no follow-up and "
               f"contribute nothing; EVENTS at 0 are kept by CoxPH and the C-index but are "
               f"read as CENSORED by the XGBoost arms - see to_signed_labels.")

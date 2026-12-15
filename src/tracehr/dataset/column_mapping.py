@@ -13,6 +13,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from ..training.runtime import labelled
 from .cohort import DURATION_COL
 from .meds_reader import ABS_COL, AGE_COL, parquet_files
 
@@ -153,7 +154,8 @@ def resolve_columns(config: dict, parquet_path: str | None = None) -> dict[str, 
             "timestamp_col": block["timestamp_col"]}
     if parquet_path is not None:
         _check_input_files(parquet_path, cols)
-    print(f"[columns] resolved: {cols}")
+    labelled("Columns", f"id {cols['id_col']}, token {cols['tok_col']}, time {cols['timestamp_col']}, "
+                        f"type {cols['type_col']}")
     return cols
 
 
@@ -226,5 +228,6 @@ def resolve_anchor_columns(config: dict, parquet_path: str | None = None,
         _check_timestamp_column(parquet_path, acols["timestamp_col"], "anchor_columns.timestamp_col")
         if censor is not None:
             _check_timestamp_column(parquet_path, censor, "anchor_columns.censor_timestamp_col")
-    print(f"[anchor_columns] resolved: {acols}")
+    labelled("Anchor cols", f"id {acols['id_col']}, time {acols['timestamp_col']}, target "
+                            f"{acols['target_col']}, censor time {acols['censor_timestamp_col']}")
     return acols

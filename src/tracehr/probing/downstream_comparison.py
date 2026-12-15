@@ -50,6 +50,7 @@ from sklearn.metrics import precision_recall_curve, roc_curve
 
 from ..finetuning.survival_core import km_by_risk_panel, split_survival_labels, survival_metrics
 from ..generation.model_io import json_safe
+from ..training.runtime import section, warn
 from .ml_classification import (
     classification_metrics,
     cross_validate_sklearn_classifier,
@@ -191,13 +192,11 @@ def detect_target_task(values, label: str = "target", source: str | None = None)
     print(f"[downstream] task=regression (autodetected from '{label}': {len(y)} values, "
           f"{len(uniq)} distinct, range [{uniq[0]:.4g}, {uniq[-1]:.4g}], mean {y.mean():.4g})")
     if len(uniq) <= 10 and (uniq >= 0).all() and np.equal(np.mod(uniq, 1), 0).all():
-        print("\n" + "!" * 78)
-        print(f"!! WARNING: '{label}' looks like integer class codes "
-              f"({{{', '.join(f'{v:g}' for v in uniq)}}}) but is being treated as a")
-        print("!! CONTINUOUS target: the models are fit by regression, not classification.")
-        print("!! That is correct for a count/score outcome. For multiclass classification")
-        print("!! use pipeline 06 (finetuning.task: multiclass) instead.")
-        print("!" * 78 + "\n")
+        warn("downstream", f"'{label}' looks like integer class codes "
+                           f"({{{', '.join(f'{v:g}' for v in uniq)}}}) but is treated as a CONTINUOUS "
+                           f"target: the models are fit by regression, not classification. That is "
+                           f"correct for a count/score outcome; for multiclass classification use "
+                           f"pipeline 06 (finetuning.task: multiclass) instead.")
     return "regression"
 
 
@@ -272,8 +271,8 @@ def _split_labels(tr: pd.DataFrame, te: pd.DataFrame, emb_df: pd.DataFrame,
         y_te = te[["duration", "target"]].to_numpy(dtype=np.float64)
     else:
         y_tr, y_te = tr["target"].to_numpy(), te["target"].to_numpy()
-    print(f"[downstream] task={task}: train anchors={len(tr)} ({_describe_labels(y_tr, task)}), "
-          f"test anchors={len(te)} ({_describe_labels(y_te, task)})")
+    print(f"[downstream] embedded: train anchors={len(tr):,} ({_describe_labels(y_tr, task)}), "
+          f"test anchors={len(te):,} ({_describe_labels(y_te, task)})")
     return y_tr, y_te
 
 
@@ -327,11 +326,11 @@ def _feature_arms(tr: pd.DataFrame, te: pd.DataFrame, emb_df: pd.DataFrame, itos
     # and train/test share one mapping. sorted(...) codes "female"/"male" as 0/1.
     sex_categories = sorted(emb_df["Sex"].dropna().unique().tolist())
     if len(sex_categories) < 2:
-        print(f"[downstream] WARNING: Sex has <2 distinct values {sex_categories}; "
-              f"the Sex+Age baseline is effectively age-only.")
+        warn("downstream", f"Sex has <2 distinct values {sex_categories}; "
+                           f"the Sex+Age baseline is effectively age-only.")
     elif len(sex_categories) > 2:
-        print(f"[downstream] WARNING: Sex has >2 distinct values {sex_categories}; "
-              f"only the first two are coded 0/1, the rest map to 0.5.")
+        warn("downstream", f"Sex has >2 distinct values {sex_categories}; "
+                           f"only the first two are coded 0/1, the rest map to 0.5.")
     X_demo_tr = demographic_matrix(tr, sex_categories)
     X_demo_te = demographic_matrix(te, sex_categories)
     # Token counts only: sex and age reach every arm through the demographic block below,
@@ -363,9 +362,9 @@ def _feature_arms(tr: pd.DataFrame, te: pd.DataFrame, emb_df: pd.DataFrame, itos
 
     X_bow_tr, X_bow_te = _bow(tr), _bow(te)
     if unmapped:
-        print(f"[downstream] WARNING: {len(unmapped)} bow_tokens are absent from the "
-              f"vocabulary and were dropped, e.g. {sorted(unmapped)[:5]}. The embeddings "
-              f"were probably built against a different vocabulary than the one passed here.")
+        warn("downstream", f"{len(unmapped)} bow_tokens are absent from the "
+                           f"vocabulary and were dropped, e.g. {sorted(unmapped)[:5]}. The embeddings "
+                           f"were probably built against a different vocabulary than the one passed here.")
     # How much out-of-vocabulary mass the <UNK> column carries is data-dependent and decides
     # whether that feature means anything, so report it rather than leaving it implicit.
     if "<UNK>" in itos:
@@ -431,7 +430,7 @@ def _fit_arms(arms: list[tuple], task: str, learners: _Learners, y_tr: np.ndarra
             kind = "linear"
         else:
             est, cv = learners.cv_tree(Xtr, y_tr, learners.xgb_params, n_folds=n_folds,
-                                       random_state=random_state, groups=groups)
+                                       random_state=random_state, groups=groups, model_name=name)
             scaler, kind = None, "tree"
         p = _predict(learner, task, est, scaler, Xte)
         results[name] = {"metrics": learners.metric_fn(y_te, p), "cv": cv, "proba": p, "y": y_te,
@@ -453,6 +452,22 @@ def _write_metrics(results: dict[str, dict], output_dir: Path) -> None:
         # json_safe: an undefined metric is NaN in numpy and null on disk. json.dump would
         # otherwise write a bare NaN, which no strict JSON parser will read back.
         json.dump(json_safe(metrics_out), f, indent=2)
+
+
+def _write_test_predictions(te: pd.DataFrame, results: dict[str, dict], task: str,
+                            id_col: str, output_dir: Path) -> None:
+    """downstream_test_predictions.parquet: one row per test anchor - the patient, the anchor
+    age, the label (and, for survival, the duration) - and every arm's test output in a
+    column named after the arm: positive-class probability (binary), predicted value
+    (regression) or risk score, higher = higher risk (survival; the scale differs by arm).
+    They are the arrays downstream_metrics.json's test metrics were computed from, in the
+    test rows' order, so those metrics can be recomputed and bootstrapped after the run.
+    A patient can have several anchors: resample patients, not rows."""
+    keys = [id_col, "anchor_age", "target"] + (["duration"] if task == "survival" else [])
+    predictions = te[keys].copy()
+    for name, r in results.items():
+        predictions[name] = r["proba"]
+    predictions.to_parquet(output_dir / "downstream_test_predictions.parquet", index=False)
 
 
 def _plot_results(results: dict[str, dict], task: str, y_te: np.ndarray, output_dir: Path) -> None:
@@ -549,9 +564,15 @@ def run_downstream_comparison(
     n_folds = _capped_folds(task, n_folds, train_ids, y_tr)
 
     arms = _feature_arms(tr, te, emb_df, itos, vocab_size, special_ids)
+    section(f"Cross-validation ({n_folds} folds, shared by all arms)")
+    if task == "binary" and y_tr.sum() > 0:
+        # The value cross_validate_xgboost_classifier sets for every XGBoost arm
+        print(f"XGBoost scale_pos_weight {(len(y_tr) - y_tr.sum()) / y_tr.sum():.2f} (negatives / "
+              f"positives of the training anchors)")
     results, shap_inputs = _fit_arms(arms, task, learners, y_tr, y_te, n_folds=n_folds,
                                      random_state=random_state, groups=groups)
     _write_metrics(results, output_dir)
+    _write_test_predictions(te, results, task, id_col, output_dir)
     _plot_results(results, task, y_te, output_dir)
     _print_summary(results, task)
 

@@ -23,9 +23,8 @@ def plot_losses(train_losses, val_losses, out_png: str) -> None:
 
 
 def plot_epoch_metric(values, out_png: str, *, label: str, ylabel: str, title: str, color: str,
-                      ylim=None, saved_name=None) -> None:
-    """One validation metric per epoch. ylim fixes the y range; saved_name, when given, prints
-    "<saved_name> plot saved to <out_png>"."""
+                      ylim=None) -> None:
+    """One validation metric per epoch. ylim fixes the y range."""
     plt.figure(figsize=(10, 6))
     plt.plot(range(1, len(values)+1), values, label=label, color=color, marker='s', markersize=4)
     plt.xlabel("Epoch", fontsize=12)
@@ -38,31 +37,26 @@ def plot_epoch_metric(values, out_png: str, *, label: str, ylabel: str, title: s
     plt.tight_layout()
     plt.savefig(out_png, dpi=300)
     plt.close()
-    if saved_name:
-        print(f"{saved_name} plot saved to {out_png}")
 
 
 def plot_perplexity(val_perplexities, out_png: str) -> None:
     """Validation perplexity per epoch (pipeline 01)."""
     plot_epoch_metric(val_perplexities, out_png, label="Validation", ylabel="Perplexity",
-                      title="Validation Perplexity Across Epochs", color="coral",
-                      saved_name="Perplexity")
+                      title="Validation Perplexity Across Epochs", color="coral")
 
 
 def plot_accuracy(val_accuracies, out_png: str) -> None:
     """Validation token accuracy per epoch (pipeline 01)."""
     plot_epoch_metric(val_accuracies, out_png, label="Validation", ylabel="Accuracy",
-                      title="Validation Accuracy Across Epochs", color="seagreen", ylim=[0, 1],
-                      saved_name="Accuracy")
+                      title="Validation Accuracy Across Epochs", color="seagreen", ylim=[0, 1])
 
 
 def plot_all_batch_losses(all_batch_losses: list[list[float]], out_png: str, *,
                           title: str = "Training Loss per Batch (All Epochs)",
-                          epoch_labels: str = "text", announce: bool = True) -> None:
+                          epoch_labels: str = "text") -> None:
     """Every batch loss of the run (one list per epoch), with a moving average and the epoch
     boundaries marked. epoch_labels "text" writes E2, E3, ... at each boundary (pipeline
-    01); "legend" names the boundary lines once in the legend (pipeline 06). announce
-    prints where the figure was saved."""
+    01); "legend" names the boundary lines once in the legend (pipeline 06)."""
     plt.figure(figsize=(14, 6))
 
     # Flatten all batch losses with epoch boundaries
@@ -100,5 +94,3 @@ def plot_all_batch_losses(all_batch_losses: list[list[float]], out_png: str, *,
     plt.tight_layout()
     plt.savefig(out_png, dpi=300)
     plt.close()
-    if announce:
-        print(f"All-epoch batch loss plot saved to {out_png}")

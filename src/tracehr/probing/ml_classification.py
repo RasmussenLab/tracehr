@@ -10,7 +10,7 @@ from sklearn.metrics import average_precision_score, confusion_matrix, f1_score,
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
-from .cross_validation import cross_validate_sklearn, cross_validate_xgboost, print_cv_header
+from .cross_validation import cross_validate_sklearn, cross_validate_xgboost
 
 # The binary metrics every cross-validation fold records, in this order
 CV_METRICS = ("auc_roc", "avg_precision", "f1_score", "sensitivity", "specificity")
@@ -122,11 +122,10 @@ def cross_validate_sklearn_classifier(
 ) -> tuple[object, StandardScaler | None, dict[str, list[float]]]:
     """Stratified k-fold CV of a scikit-learn classifier (folds grouped by patient when
     groups is given), then a refit on all rows. Returns (classifier, scaler, cv_metrics)."""
-    print_cv_header(model_name, n_folds)
     return cross_validate_sklearn(
         clf, X, y, model_name, _stratified_folds(X, y, n_folds, random_state, groups),
         predict=_positive_proba, fold_metrics=classification_metrics, metric_keys=CV_METRICS,
-        headline=("auc_roc", "AUC"), n_folds=n_folds, scale_features=scale_features)
+        headline=("auc_roc", "AUROC"), n_folds=n_folds, scale_features=scale_features)
 
 
 def cross_validate_xgboost_classifier(
@@ -138,12 +137,12 @@ def cross_validate_xgboost_classifier(
     early_stopping_rounds: int = 30,
     random_state: int = 42,
     scale_pos_weight: float | None = None,
-    groups: np.ndarray | None = None
+    groups: np.ndarray | None = None,
+    model_name: str = "XGBoost"
 ) -> tuple[xgb.Booster, dict[str, list[float]]]:
     """Stratified k-fold CV of an XGBoost classifier, then a refit on all rows. Without
-    scale_pos_weight the class imbalance sets it (negatives / positives, printed)."""
-    print_cv_header("XGBoost", n_folds)
-
+    scale_pos_weight the class imbalance sets it (negatives / positives; pipeline 05 prints
+    it once per outcome). model_name names the arm's printed line."""
     params = params.copy()
 
     if scale_pos_weight is None:
@@ -151,12 +150,12 @@ def cross_validate_xgboost_classifier(
         n_neg = len(y) - n_pos
         if n_pos > 0:
             scale_pos_weight = n_neg / n_pos
-            print(f"  Auto scale_pos_weight: {scale_pos_weight:.2f}")
     if scale_pos_weight is not None:
         params['scale_pos_weight'] = scale_pos_weight
 
     return cross_validate_xgboost(
-        X, y, y, params, _stratified_folds(X, y, n_folds, random_state, groups), stratify=y,
-        fold_metrics=classification_metrics, metric_keys=CV_METRICS, headline=("auc_roc", "AUC"),
+        X, y, y, params, _stratified_folds(X, y, n_folds, random_state, groups),
+        model_name=model_name, stratify=y,
+        fold_metrics=classification_metrics, metric_keys=CV_METRICS, headline=("auc_roc", "AUROC"),
         n_folds=n_folds, num_boost_round=num_boost_round,
         early_stopping_rounds=early_stopping_rounds, random_state=random_state, groups=groups)

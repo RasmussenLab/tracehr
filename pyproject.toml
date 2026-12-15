@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracehr"
-version = "0.2.0"
+version = "0.3.0"
 description = "EHR sequences + decoder-only transformer tooling"
 readme = "README.md"
 license = "Apache-2.0"
@@ -25,6 +25,7 @@ dependencies = [
     "PyYAML>=6.0.1",
     "xgboost>=2.1",        # predict() uses every tree (2.0+)
     "joblib>=1.4",         # saves the fitted linear models
+    "captum>=0.9",         # explanations of pipelines 03 and 06; 0.8 requires numpy<2
 ]
 
 [project.scripts]

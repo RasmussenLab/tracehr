@@ -25,7 +25,6 @@ from .meds_reader import (
     parquet_files,
     parquet_id_class,
     stream_patient_sequences,
-    warn_precluster,
 )
 from .ntp_batching import (
     build_ntp_labels,
@@ -148,7 +147,6 @@ class RawStreamingNTPDataset(IterableDataset):
         self._rng_seed = None  # The torch.initial_seed() it was built from; see _iter_items
         self._shuffle_epoch = 0  # Mixed into the shuffle seed; see _shuffle_items
         self.seed = int(seed)
-        warn_precluster(parquet_path)
 
         self.patient_ids = (
             load_patient_id_filter(ids_path)
@@ -383,7 +381,6 @@ class StreamingAnchorsDataset(Dataset):
         self.max_seq_len = max_seq_len
         self.time_before_event = time_before_event
         self.remove_cutoff_token = remove_cutoff_token
-        warn_precluster(parquet_path)
 
         # Anchors: one row per sample; the target column is optional so an anchors-only
         # table (patient id + anchor time_age) also works, e.g. for generation

@@ -10,7 +10,6 @@ import torch
 
 from ..dataset.vocabulary import encode_type_value, normalize_tokens, type_counts_per_token
 from ..dataset.windows import build_window, window_capacity
-from .explainability import explain_generated
 
 
 def _abstain_prob(model, logits: torch.Tensor) -> torch.Tensor | None:
@@ -194,7 +193,7 @@ def generate_tokens(
     batch_size: int = 64,
     type_lookup: np.ndarray | None = None,
     allowed_token_ids: set[int] | None = None,
-    explain: dict | None = None,
+    explainer=None,
 ) -> pd.DataFrame:
     """Greedy autoregressive rollout from each anchor-truncated prompt.
 
@@ -205,11 +204,11 @@ def generate_tokens(
     are the real event at this step of the continuation right after the prompt (filtered
     to allowed_token_ids when set; None / NaN past the end of the record), and
     true_token_prob / true_token_rank its probability in `probs` and its rank under the full
-    distribution (as pipeline 02 ranks a target; NaN / <NA> without a real event). With
-    `explain` (the settings from explainability.resolve_explainability) each step-1 row also
-    gets context_ages and attr_<method> / top_<method>: the token generated at the anchor
-    attributed to the exact window that produced it (see explainability.explain_generated);
-    the later steps, which read the model's own generated events, are not explained.
+    distribution (as pipeline 02 ranks a target; NaN / <NA> without a real event). With an
+    explainer (explainability.generation_explain.GenerationExplainer) the step-1 predictions,
+    made from the real history, are explained on the exact windows that produced them; the
+    explanations go to the explainer's own file, so the rows here do not depend on it. The
+    later steps, which read the model's own generated events, are not explained.
     Time handling:
     t2e active -> each step advances by the model's median gap (the median of the interval
     distribution its loss scores, t2e_median_gap);
@@ -262,11 +261,11 @@ def generate_tokens(
             true_ranks = (1 + (logits > logits.gather(1, true_ids.unsqueeze(1))).sum(dim=-1)).cpu().numpy()
             deltas = (out["predicted_time_delta"][bidx, last].cpu().numpy()
                       if time_source == "t2e" else None)
-            # Optional explainability: step 1's picks, the predictions at the anchor from the
-            # real history, attributed to the window that produced them
-            attributions = (explain_generated(model, batch, np.stack([w[1] for w in wins]), last, picks,
-                                              itos, explain, batch_size)
-                            if explain is not None and step == 1 else None)
+            # Optional explainability: step 1's predictions, at the anchor from the real
+            # history, explained on the windows that produced them
+            if explainer is not None and step == 1:
+                explainer.explain(batch, np.stack([w[1] for w in wins]), picks,
+                                  [(lo + j, p) for j, p in enumerate(chunk)])
 
             for j, p in enumerate(chunk):
                 tok = int(picks[j])
@@ -297,7 +296,6 @@ def generate_tokens(
                     "true_age": true_age,
                     "time_source": time_source,
                     **({"abstain_prob": float(abstain[j])} if abstain is not None else {}),
-                    **(attributions[j] if attributions is not None else {}),
                 })
                 p["toks"].append(tok)
                 p["ages"].append(new_age if dt is not None else (p["ages"][-1] if p["ages"] else 0.0))

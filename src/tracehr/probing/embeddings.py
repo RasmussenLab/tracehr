@@ -154,7 +154,6 @@ def write_extraction_meta(output_dir, emb_df: pd.DataFrame | None, **settings) -
     # default=str: the settings dicts carry Paths and enums that json refuses on its own.
     with open(path, "w") as f:
         json.dump(meta, f, indent=2, default=str)
-    print(f"[embeddings] extraction settings -> {path}")
     return path
 
 
@@ -488,8 +487,8 @@ def extract_anchor_grid_embeddings(
     _flush()  # the last, partial chunk
 
     missing = n_anchors - n_found
-    print(f"[embeddings] {n_rows} rows from {n_anchors - missing - dropped} of {n_anchors} anchors "
-          f"({missing} dropped: patient not in the input; {dropped} dropped: fewer than "
+    print(f"[embeddings] {n_rows:,} rows from {n_anchors - missing - dropped:,} of {n_anchors:,} anchors "
+          f"({missing:,} dropped: patient not in the input; {dropped:,} dropped: fewer than "
           f"min_seq_len={min_seq_len} clinical event(s) before the cutoff); "
           f"mode={'grid(timestep=' + str(timestep) + ' days)' if grid else 'single-anchor'}")
     # Zero rows would otherwise give a frame (and parquet) with no columns at all.

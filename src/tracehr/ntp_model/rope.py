@@ -13,8 +13,8 @@ In Age mode each pair of head dimensions is a clock hand with its own turn rate:
                 never wraps - long gaps stay unambiguous.
 The hands in between are spaced geometrically (hours, days, months, years, decades), so
 reading them together pins down any gap from a minute to a lifetime. The ladder is fixed by
-the 1-minute time resolution and the model config; the [rope] line printed at startup shows
-it for the run's head_dim.
+the 1-minute time resolution and the model config; pipeline 01's RoPE line shows its range
+for the run's head_dim.
 """
 
 import torch

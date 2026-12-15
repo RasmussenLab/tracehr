@@ -33,8 +33,11 @@ finetuning:
   # (the anchor event stays in the input). With false the anchor must be the prediction
   # time: an outcome-onset anchor would put the outcome event itself into the input.
   time_before_event: 0
-  remove_cutoff_token: false    # false flips the cutoff to <= so the anchor event is kept
+  remove_cutoff_token: true     # false flips the cutoff to <= so the anchor event is kept
   max_seq_len: null             # omit/null = use the pretrained backbone's context; set a smaller int to truncate
+  # NOTE: the window floor (min_seq_len) is deliberately NOT a knob here, as in 05. It is read
+  # from the pretrained checkpoint's sequences.min_seq_len and printed at startup; setting it
+  # here is rejected. Anchors with fewer pre-anchor clinical events are dropped and reported.
 
   # Task head
   pooling: "mean"              # last | mean | max | attention
@@ -42,14 +45,14 @@ finetuning:
 
   # Optimization
   strategy: "two_phase"        # probe | full | two_phase
-  freeze_epochs: 2             # two_phase: head-only epochs before unfreezing the backbone
-  num_epochs: 20
-  batch_size: 64
+  freeze_epochs: 3             # two_phase: head-only epochs before unfreezing the backbone
+  num_epochs: 5
+  batch_size: 32
   lr: 1.0e-4
   backbone_lr: 1.0e-5          # null = same as lr
   weight_decay: 0.01
   warmup_epochs: 2
-  early_stopping_patience: 5
+  early_stopping_patience: 3
   grad_clip: 1.0
 
 # Column names of the MEDS input (every parquet file is checked against them at startup).
@@ -76,6 +79,6 @@ anchor_columns:
 explainability:
   enabled: true
   num_samples: null            # null = every test prediction; N = a random sample of N (seed 2000), for a faster run
-  top_k_tokens: 25
-  n_steps: 50                  # Integrated Gradients interpolation steps
-  plot_attention: true         # cohort attention summaries (explainability/attention_by_*)
+  top_k_tokens: 20             # codes shown in each code figure (the CSVs keep every reportable code)
+  n_steps: 10                  # Integrated Gradients interpolation steps
+  n_baselines: 3               # random code baselines each Integrated Gradients attribution averages over

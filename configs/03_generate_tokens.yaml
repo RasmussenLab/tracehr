@@ -29,23 +29,22 @@ prediction:
   raw_parquet_path: "data/synthetic/meds/data"  # MEDS input: a parquet file or a folder of shards
   anchors_path: "data/outputs/comparisons_matched/outcomes_schizophrenia_matched.parquet"  # parquet with patient id + anchor timestamp (target column not needed)
   time_before_event: 0      # same truncation semantics as the evaluation pipeline
-  remove_cutoff_token: false # true keeps events with time_age < (anchor - time_before_event) (the anchor event is then step 1's real event); false keeps time_age <= (anchor - time_before_event) (the anchor event stays in the prompt)
+  remove_cutoff_token: true # true keeps events with time_age < (anchor - time_before_event) (the anchor event is then step 1's real event); false keeps time_age <= (anchor - time_before_event) (the anchor event stays in the prompt)
   allowed_token_names: null # optional list of token names as in the data, e.g. ["e11.9", "death"] (case-insensitive; quote numeric codes): restrict generated tokens to this set; names not in the vocabulary are skipped with a warning; null or [] = no restriction (probs stay full-vocab)
 
-# Optional explainability: attribute the token generated at step 1 (the prediction at the
-# anchor, from the real history) to the context it was generated from. Adds to the step-1 rows
-# of generations.parquet context_ages, attr_<method> (one signed score per context_tokens entry:
-# the change in log p(generated token), + raises / - lowers) and top_<method> (the events with
-# the largest |score| as position/token/score), and writes cohort summaries to
-# output_dir/explainability/ (aggregates of at least 5 patients): Integrated Gradients by code
-# and by time before the prediction, under pipeline 06's names; occlusion by time before the
-# prediction (time_before_prediction_occlusion: the mean score of one dropped event, last event
-# separately). Slower when enabled.
+# Optional explainability: explain the prediction at step 1 (at the anchor, from the real
+# history) for the real next event, the generated token and each code of target_token_names,
+# with Captum: Integrated Gradients of the codes and of the times, occlusion of every copy of a
+# code and of every time window, and the readout attention. Writes token_attributions.parquet
+# (patient level) and cohort summaries to output_dir/explainability/ (aggregates of at least 5
+# patients). Slower when enabled.
 explainability:
   enabled: false
-  methods: ["integrated_gradients", "occlusion"]  # one or both: Integrated Gradients from a zero-vector token baseline | occlusion = the event dropped from the window
-  n_steps: 50          # Integrated Gradients interpolation steps
-  top_k_tokens: 10     # events listed in each top_<method>, and codes shown in the summary figure
+  num_samples: null            # null = every prompt; N = a random sample of N (seed 2000), for a faster run
+  top_k_tokens: 20             # codes shown in each code figure (the CSVs keep every reportable code)
+  n_steps: 10                  # Integrated Gradients interpolation steps
+  n_baselines: 3               # random code baselines each Integrated Gradients attribution averages over
+  target_token_names: null     # optional codes as in the data, e.g. ["f20", "n03"] (case-insensitive; quote numeric codes), each also explained for every explained prediction; each adds one Integrated Gradients run per prediction; null or [] = none
 
 # Column names of the MEDS input (every parquet file is checked against them at startup).
 # time_age and time_abs are computed from timestamp_col.

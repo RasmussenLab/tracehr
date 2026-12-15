@@ -13,6 +13,7 @@ validation set is compared fairly and best_model.pt stays the best of the whole 
 from pathlib import Path
 
 from ..ntp_model.config import NTPTransformerConfig
+from .runtime import warn
 
 # Yaml keys that may differ from the checkpoint's (a key also covers everything under it).
 # The list names what may change, not what is checked, so a setting added later is checked
@@ -64,11 +65,11 @@ def resolve_resume_checkpoint(setting, output_dir, key: str) -> Path | None:
 
     if requested is not None and requested.is_file():
         if latest.is_file() and latest.resolve() != requested.resolve():
-            print(f"[resume] WARNING: resuming from {key} {requested}; {latest} is another "
+            warn("resume", f"resuming from {key} {requested}; {latest} is another "
                   f"checkpoint and will be overwritten.")
         return requested
     if requested is not None:
-        print(f"[resume] WARNING: {key} {str(requested)!r} does not exist.")
+        warn("resume", f"{key} {str(requested)!r} does not exist.")
     if latest.is_file():
         print(f"[resume] Found {latest}: resuming from it.")
         return latest

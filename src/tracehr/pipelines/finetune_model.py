@@ -7,10 +7,12 @@ anchor timestamp, target), and the ORIGINAL pretraining split id files. The outc
 file is auto-partitioned by intersecting its patients with train/val/test ids,
 so pretraining split membership is preserved exactly. A patient may have several
 anchors (one sample each, all in the patient's split); rows missing the anchor or
-the outcome are dropped and reported (load_anchors). The pretrained LM head is
+the outcome are dropped and reported (load_anchors), and so are anchors with fewer
+pre-anchor clinical events than the training min_seq_len, read off the pretrained
+checkpoint exactly as in pipeline 05 (window floor). The pretrained LM head is
 replaced by a task head (regression | binary | multiclass | survival) and finetuned
 with a selectable strategy (probe | full | two_phase). Optional explainability: Integrated
-Gradients and readout attention for every test prediction. Outputs: checkpoints,
+Gradients, occlusion and readout attention for every test prediction (or a seeded sample). Outputs: checkpoints,
 training_curves, test_metrics.json, test_eval (figure + tables), predictions.parquet,
 token_attributions.parquet and an explainability/ directory of cohort summaries. The test
 results come from best_model.pt (the epoch with the best validation score), which
@@ -32,6 +34,7 @@ EXCLUDED; false keeps Age <= (anchor - time_before_event), so the anchor event i
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -46,15 +49,26 @@ from tracehr.dataset.meds_reader import load_event_times
 from tracehr.dataset.ntp_batching import collate_fn
 from tracehr.dataset.streaming_datasets import StreamingAnchorsDataset
 from tracehr.dataset.vocabulary import load_vocab, vocabulary_fingerprint
+from tracehr.dataset.windows import preamble_spec, validate_window_floor, window_capacity
 from tracehr.finetuning.finetune import finetune
 from tracehr.finetuning.finetune_plots import HIDDEN, plot_training_curves
 from tracehr.finetuning.outcome_evaluation import evaluate_outcome, plot_outcome_eval, reportable_metrics
-from tracehr.finetuning.outcome_explain import explain_outcome_predictions, old_individual_files
+from tracehr.explainability.explain_settings import resolve_explainability
+from tracehr.explainability.outcome_explain import explain_outcome_predictions, old_individual_files
 from tracehr.finetuning.outcome_model import NTPOutcomeModel
 from tracehr.finetuning.survival_core import detect_survival_task
 from tracehr.generation.model_io import check_vocab_fingerprint, json_safe, load_checkpoint
+from tracehr.probing.window_floor import reject_min_seq_len_key, window_floor_from_checkpoint
 from tracehr.training.resume import config_differences, resolve_resume_checkpoint
-from tracehr.training.runtime import batch_to_device, resolve_device
+from tracehr.training.runtime import (
+    batch_to_device,
+    labelled,
+    resolve_device,
+    run_footer,
+    run_header,
+    section,
+    warn,
+)
 
 # strategy -> (freeze_backbone at construction, unfreeze_after_epochs)
 _STRATEGY = {
@@ -143,9 +157,9 @@ def _check_resume_checkpoint(path: Path, config: dict, vocab_fp: str) -> None:
         print("[resume] allowed setting changes: " + "; ".join(allowed))
 
 
-def _check_finetune_settings(ft: dict, config: dict) -> tuple[str, str]:
-    """(task, strategy) of the finetuning block, after checking them, two_phase's
-    freeze_epochs and explainability.n_steps and num_samples - all before any data is read."""
+def _check_finetune_settings(ft: dict) -> tuple[str, str]:
+    """(task, strategy) of the finetuning block, after checking them and two_phase's
+    freeze_epochs - all before any data is read."""
     task = ft["task"]
     if task not in ("regression", "binary", "multiclass", "survival"):
         raise ValueError(
@@ -163,17 +177,6 @@ def _check_finetune_settings(ft: dict, config: dict) -> tuple[str, str]:
                 f"finetuning.freeze_epochs must be a whole number from 1 to num_epochs - 1 for "
                 f"strategy two_phase (num_epochs is {ft['num_epochs']}), got {fe!r}. Use strategy "
                 f"probe to keep the backbone frozen, or full to train it from the start.")
-    # Checked here, before training, because explainability runs only after it:
-    # n_steps < 1 divides by zero in Integrated Gradients and every attribution is NaN.
-    expl_cfg = config.get("explainability", {})
-    n_steps = expl_cfg.get("n_steps", 50)
-    if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 1:
-        raise ValueError(f"explainability.n_steps must be a whole number >= 1, got {n_steps!r}.")
-    num_samples = expl_cfg.get("num_samples")
-    if num_samples is not None and (isinstance(num_samples, bool) or not isinstance(num_samples, int)
-                                    or num_samples < 1):
-        raise ValueError(f"explainability.num_samples must be null (every test prediction) or a "
-                         f"whole number >= 1, got {num_samples!r}.")
     return task, strategy
 
 
@@ -216,11 +219,11 @@ def _resolve_splits(anchors: pd.DataFrame, ft: dict, task: str, id_col: str, tar
     for name in ("train", "val", "test"):
         pids = resolved[name]
         rows = anchors[anchors[id_col].isin(pids)]
-        print(f"  {name:<5}: {len(pids)} patients, {len(rows)} anchors")
+        labelled(f"  {name}", f"{len(pids):,} patients, {len(rows):,} anchors")
         if len(rows):
             _validate_targets(task, rows[target_col].to_numpy(),
                               rows[duration_col].to_numpy() if duration_col is not None else None)
-    print(f"  dropped (in outcomes file but no split): {len(dropped)}")
+    labelled("  no split", f"{len(dropped):,} patients of the outcomes file are in no split (dropped)")
     if not resolved["train"] or not resolved["val"]:
         raise ValueError("Empty train or val split after resolution — check the id files and outcomes file overlap.")
 
@@ -244,7 +247,7 @@ def _class_weights(task: str, train_labels: np.ndarray, num_classes: int | None,
                 f"binary: the train split has only one class (pos={int(n_pos)}, neg={int(n_neg)} windows); "
                 f"finetuning needs both 0 and 1 targets in train. Check '{target_col}' and the split id files.")
         pos_weight = torch.tensor([n_neg / max(n_pos, 1.0)], dtype=torch.float32)
-        print(f"pos_weight (auto): {pos_weight.item():.4f}")
+        labelled("pos_weight", f"{pos_weight.item():.4f} (negatives / positives of the train windows)")
     elif task == "multiclass":
         counts = np.bincount(train_labels.astype(int), minlength=num_classes).astype(np.float32)
         # Class ids index the head's outputs: they must be 0..K-1 with every class in train. A gap
@@ -258,7 +261,7 @@ def _class_weights(task: str, train_labels: np.ndarray, num_classes: int | None,
                 f"0..{num_classes - 1}, each present in the train split; re-code it "
                 f"(e.g. 1-based ids -> subtract 1).")
         class_weights = torch.tensor(len(train_labels) / (num_classes * np.clip(counts, 1.0, None)), dtype=torch.float32)
-        print(f"class_weights (auto): {class_weights.tolist()}")
+        labelled("Class weights", ", ".join(f"{w:.4f}" for w in class_weights.tolist()))
     return pos_weight, class_weights
 
 
@@ -298,7 +301,8 @@ def _write_test_metrics(model: NTPOutcomeModel, test_dataset: StreamingAnchorsDa
         "t2e_weight": pretrain_mc.get("t2e_weight"),
     }
     test_metrics["evaluated_model"] = evaluated_model
-    print("Test metrics:", json.dumps(json_safe({k: v for k, v in test_metrics.items() if not isinstance(v, dict)}), indent=2))
+    labelled("Test", "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}"
+                               for k, v in json_safe(test_metrics).items() if not isinstance(v, dict)))
     with open(output_dir / "test_metrics.json", "w") as f:
         json.dump(json_safe(test_metrics), f, indent=2)
 
@@ -343,7 +347,7 @@ def _write_predictions(model: NTPOutcomeModel, datasets: dict, task: str, batch_
                     preds_rows.append(row)
                 cursor += bs
     pd.DataFrame(preds_rows).to_parquet(output_dir / "predictions.parquet", index=False)
-    print(f"Saved predictions.parquet ({len(preds_rows)} rows)")
+    labelled("Predictions", f"{len(preds_rows):,} rows -> predictions.parquet")
 
 
 def _plot_test_eval(model: NTPOutcomeModel, test_dataset: StreamingAnchorsDataset,
@@ -367,12 +371,12 @@ def _plot_test_eval(model: NTPOutcomeModel, test_dataset: StreamingAnchorsDatase
 
 def main(config_path: str):
     """Finetune, evaluate and explain the outcome model of the yaml at config_path."""
-    print("Loading the config file...")
+    start = run_header("06 finetune_model", config_path)
     with open(config_path) as f:
         config = yaml.safe_load(f)
 
     device = torch.device(resolve_device(config["hardware"]["device"]))
-    print(f"Using device: {device}")
+    labelled("Device", device)
 
     torch.manual_seed(2000)
     np.random.seed(2000)
@@ -380,8 +384,9 @@ def main(config_path: str):
         torch.cuda.manual_seed_all(2000)
 
     ft = config["finetuning"]
-    task, strategy = _check_finetune_settings(ft, config)
-    expl_cfg = config.get("explainability", {})
+    task, strategy = _check_finetune_settings(ft)
+    # Checked here, before training, because explainability runs only after it (None = off)
+    explain = resolve_explainability(config.get("explainability"), "06")
 
     output_dir = Path(ft["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -396,19 +401,21 @@ def main(config_path: str):
     id_col, age_col, target_col = acols["id_col"], acols["age_col"], acols["target_col"]
     # Survival only; None everywhere else, which leaves every label path below scalar.
     duration_col = acols["duration_col"] if task == "survival" else None
-    print(f"[time] time_age and the anchors are in DAYS, computed from the timestamps. "
-          f"task={task}, strategy={strategy}")
+    labelled("Task", f"{task}, strategy {strategy}; times in days, computed from the timestamps")
 
     # ── Vocabulary and pretrained backbone ────────────────────────────────────
-    print("\nLoading vocabulary + pretrained model...")
+    section("Model")
     stoi, itos, vocab_stats = load_vocab(config["data"]["vocab_path"])
     vocab_itos = {i: tok for i, tok in enumerate(itos)}
-    print(f"Vocabulary size: {len(itos)}")
+    labelled("Vocabulary", f"{len(itos):,} tokens in {config['data']['vocab_path']}")
 
     # ── Load the pretrained backbone ONCE and reconcile window geometry ───────
     # This load is reused for the model and the provenance in test_metrics.json.
     backbone, pretrain_ckpt = load_checkpoint(
         config["checkpoint"]["pretrained_checkpoint_path"], config["data"]["vocab_path"], str(device))
+    labelled("Backbone", f"{config['checkpoint']['pretrained_checkpoint_path']}: epoch "
+                         f"{pretrain_ckpt.get('epoch', '?')} (loss_mode={backbone.loss_mode}, "
+                         f"t2e_weight={backbone.t2e_weight:g})")
     # The vocabulary the backbone was verified against, recorded in every finetune checkpoint
     # so a resume and the best-model reload below refuse one trained on another vocabulary.
     vocab_fp = vocabulary_fingerprint(stoi, vocab_stats, use_type=bool(backbone.config.use_type))
@@ -417,15 +424,20 @@ def main(config_path: str):
     if resume_path is not None:
         _check_resume_checkpoint(resume_path, config, vocab_fp)
     max_seq_len = _reconcile_max_seq_len(ft, backbone)
+    # Window floor: taken from the checkpoint, never from this config, as in pipeline 05, so
+    # 05 and 06 score the same anchors. Checked against the finetune window before any data is read.
+    min_seq_len = window_floor_from_checkpoint(pretrain_ckpt)
+    reject_min_seq_len_key(ft, "finetuning", current=min_seq_len)
+    validate_window_floor(min_seq_len, window_capacity(max_seq_len, preamble_spec(vocab_stats).slots))
 
     # Each patient's rows are checked once; the readers leave out the rows and patients
     # that fail and compute time_age and time_abs from the timestamps (the anchors too).
     time_abs_col = enabled_col(cols, "abstime_col", backbone.use_time_abs, "model.use_time_abs")
+    section("Input")
     event_times = load_event_times(ft["raw_parquet_path"], cols, config["data"]["vocab_path"])
 
     # ── Automatic split resolution ────────────────────────────────────────────
     # Rows missing the anchor age or the outcome are dropped and reported by load_anchors.
-    print("\nResolving splits from the original pretraining id files...")
     # For survival, the duration (days from the anchor to the censor timestamp) is computed here.
     anchors = load_anchors(
         ft["anchors_path"], id_col, age_col, [target_col],
@@ -437,9 +449,10 @@ def main(config_path: str):
         yaml.dump(config, f)
 
     # ── Per-split streaming datasets (shared cutoff contract) ─────────────────
-    def make_dataset(pids: set) -> StreamingAnchorsDataset:
-        """The anchored windows of the patients pids, cut by the shared cutoff rule."""
-        return StreamingAnchorsDataset(
+    def make_dataset(pids: set, split: str) -> StreamingAnchorsDataset:
+        """The anchored windows of the patients pids, cut by the shared cutoff rule; the
+        anchors dropped by the window floor are reported, as in pipeline 05."""
+        dataset = StreamingAnchorsDataset(
             parquet_path=ft["raw_parquet_path"],   # streamed + encoded on the fly (no intermediate)
             vocab_path=config["data"]["vocab_path"],
             anchors=anchors,
@@ -447,6 +460,7 @@ def main(config_path: str):
             time_before_event=ft.get("time_before_event", 0),
             remove_cutoff_token=ft.get("remove_cutoff_token", True),
             max_seq_len=max_seq_len,               # reconciled to the pretrained backbone
+            min_seq_len=min_seq_len,               # the training window floor (checkpoint)
             id_col=cols["id_col"],
             tok_col=cols["tok_col"],
             time_age_col=cols["age_col"],
@@ -458,10 +472,16 @@ def main(config_path: str):
             outcome_duration_col=duration_col,
             event_times=event_times,
         )
+        n_anchors, n_kept = int(anchors[id_col].isin(pids).sum()), len(dataset.patient_table)
+        if n_kept < n_anchors:
+            labelled(f"  {split}", f"kept {n_kept:,}/{n_anchors:,} anchors (min_seq_len={min_seq_len}); "
+                                   f"{n_anchors - n_kept:,} dropped for no events in the input or fewer "
+                                   f"than {min_seq_len} pre-anchor clinical event(s)")
+        return dataset
 
-    train_dataset = make_dataset(resolved["train"])
-    val_dataset = make_dataset(resolved["val"])
-    print(f"\nTrain windows: {len(train_dataset)} | Val windows: {len(val_dataset)}")
+    train_dataset = make_dataset(resolved["train"], "train")
+    val_dataset = make_dataset(resolved["val"], "val")
+    labelled("Windows", f"{len(train_dataset):,} train, {len(val_dataset):,} val")
     pos_weight, class_weights = _class_weights(task, train_dataset.labels, num_classes, target_col)
 
     # ── Build the outcome model ───────────────────────────────────────────────
@@ -481,7 +501,8 @@ def main(config_path: str):
         class_weights=class_weights,
     ).to(device)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Trainable parameters: {trainable:,} | freeze_backbone={freeze_backbone} | unfreeze_after_epochs={unfreeze_after_epochs}")
+    labelled("Trainable", f"{trainable:,} parameters; freeze_backbone={freeze_backbone}, "
+                          f"unfreeze_after_epochs={unfreeze_after_epochs}")
 
     loader_kwargs = dict(num_workers=config["hardware"]["num_workers"],
                          pin_memory=config["hardware"]["pin_memory"],
@@ -491,7 +512,7 @@ def main(config_path: str):
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, **loader_kwargs)
 
     # ── Fine-tune ─────────────────────────────────────────────────────────────
-    print("\n" + "=" * 60 + "\n  FINE-TUNING\n" + "=" * 60)
+    section("Fine-tuning")
     history = finetune(
         model=model,
         train_loader=train_loader,
@@ -519,10 +540,10 @@ def main(config_path: str):
         ckpt = torch.load(best_ckpt, map_location=device, weights_only=False)
         check_vocab_fingerprint(ckpt, vocab_fp, best_ckpt, config["data"]["vocab_path"])
         model.load_state_dict(ckpt["model_state_dict"])
-        print(f"Loaded best checkpoint (epoch {ckpt.get('epoch', '?')})")
+        labelled("Best model", f"epoch {ckpt.get('epoch', '?')}, used for the test results")
     else:
-        print(f"WARNING: {output_dir} holds no best_model.pt: the test results come from the "
-              f"last-epoch weights, and test_metrics.json records this.")
+        warn("finetune", f"{output_dir} holds no best_model.pt: the test results come from the "
+                         f"last-epoch weights, and test_metrics.json records this.")
     # Which weights the test results come from, for test_metrics.json, explainability.json and
     # the training curves (redrawn once with that epoch marked)
     evaluated_model = _evaluated_model(ckpt, history, task, val_dataset)
@@ -532,12 +553,12 @@ def main(config_path: str):
 
     # ── Test evaluation and predictions ───────────────────────────────────────
     if not resolved["test"]:
-        print(f"\nNo test split resolved. Done! Outputs saved to: {output_dir}")
+        run_footer(start, f"no test split resolved; outputs in {output_dir}")
         return
-    print("\n" + "=" * 60 + "\n  TEST EVALUATION\n" + "=" * 60)
-    test_dataset = make_dataset(resolved["test"])
+    section("Test evaluation")
+    test_dataset = make_dataset(resolved["test"], "test")
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, **loader_kwargs)
-    print(f"Test windows: {len(test_dataset)}")
+    labelled("Test windows", f"{len(test_dataset):,}")
     _write_test_metrics(model, test_dataset, test_loader, device, task, pretrain_ckpt,
                         evaluated_model, output_dir)
     _write_predictions(model, {"train": train_dataset, "val": val_dataset, "test": test_dataset},
@@ -545,8 +566,8 @@ def main(config_path: str):
     _plot_test_eval(model, test_dataset, test_loader, task, device, output_dir)
 
     # ── Explainability ────────────────────────────────────────────────────────
-    if expl_cfg.get("enabled", True):
-        print("\n" + "=" * 60 + "\n  EXPLAINABILITY\n" + "=" * 60)
+    if explain is not None:
+        section("Explainability")
         explain_outcome_predictions(
             model=model,
             dataset=test_dataset,
@@ -555,21 +576,24 @@ def main(config_path: str):
             task=task,
             output_dir=str(output_dir),
             collate_fn=collate_fn,
-            num_samples=expl_cfg.get("num_samples"),
-            top_k_tokens=expl_cfg.get("top_k_tokens", 25),
-            n_steps=expl_cfg.get("n_steps", 50),
+            num_samples=explain["num_samples"],
+            top_k_tokens=explain["top_k_tokens"],
+            n_steps=explain["n_steps"],
+            n_baselines=explain["n_baselines"],
             batch_size=batch_size,
             device=str(device),
-            plot_attention=expl_cfg.get("plot_attention", True),
             evaluated_model=evaluated_model,
+            # The code baselines are drawn by the token frequencies of the training windows
+            baseline_loader=DataLoader(train_dataset, batch_size=batch_size, shuffle=False, **loader_kwargs),
         )
     else:
         old = old_individual_files(output_dir / "explainability")
         if old:
-            print(f"WARNING: explainability is off, so {output_dir / 'explainability'} still holds "
-                  f"individual-level files of an earlier run: {[p.name for p in old]}")
+            warn("finetune", f"explainability is off, so {output_dir / 'explainability'} still holds "
+                             f"individual-level files of an earlier run: {[p.name for p in old]}")
 
-    print(f"\nDone! Outputs saved to: {output_dir}")
+    run_footer(start, f"test results from {evaluated_model['checkpoint']} (epoch {evaluated_model['epoch']}) "
+                      f"-> test_metrics.json, predictions.parquet and figures in {output_dir}")
 
 
 def cli():
@@ -577,6 +601,7 @@ def cli():
     parser = argparse.ArgumentParser(description="Task-generic outcome finetuning from MEDS input")
     parser.add_argument("--config", type=str, required=True, help="Path to the stage's YAML config")
     args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)   # every line reaches a job log when printed
     main(args.config)
 
 

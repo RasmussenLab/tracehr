@@ -24,6 +24,7 @@ EXCLUDED. remove_cutoff_token: false flips to <=.
 """
 
 import argparse
+import sys
 from pathlib import Path
 
 import yaml
@@ -38,44 +39,46 @@ from tracehr.dataset.column_mapping import enabled_col, resolve_anchor_columns, 
 from tracehr.dataset.meds_reader import load_event_times
 from tracehr.dataset.vocabulary import load_vocab
 from tracehr.generation.model_io import load_checkpoint
-from tracehr.probing.embeddings import extract_anchor_grid_embeddings, write_extraction_meta
+from tracehr.probing.embeddings import (
+    EXTRACTION_META_FILE,
+    extract_anchor_grid_embeddings,
+    write_extraction_meta,
+)
 from tracehr.probing.window_floor import (
     reject_min_seq_len_key,
     report_head_window,
     window_floor_from_checkpoint,
 )
-from tracehr.training.runtime import resolve_device
+from tracehr.training.runtime import labelled, resolve_device, run_footer, run_header, section
 
 
 def main(config_path: str):
     """Extract the anchor(-grid) embeddings of the yaml at config_path and write them, with
     the run-settings sidecar, to extraction.output_dir."""
+    start = run_header("04 extract_embeddings", config_path)
     with open(config_path) as f:
         config = yaml.safe_load(f)
 
     device_str = resolve_device(config["hardware"]["device"])
-    print(f"Using device: {device_str}")
+    labelled("Device", device_str)
 
     ecfg = config["extraction"]
     output_dir = Path(ecfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
     timestep = ecfg.get("timestep")
-    print("[embeddings] time_age, the anchors and timestep are in DAYS (time_age and the "
-          "anchors computed from the timestamps)")
+    labelled("Times", "days: time_age and the anchors computed from the timestamps; timestep in days")
 
-    print("\nLoading vocabulary...")
+    section("Model")
     stoi, itos, stats = load_vocab(config["data"]["vocab_path"])
-    print(f"Vocabulary size: {len(itos)}")
-
-    print("\nLoading model...")
+    labelled("Vocabulary", f"{len(itos):,} tokens in {config['data']['vocab_path']}")
     model, checkpoint = load_checkpoint(
         checkpoint_path=config["checkpoint"]["model_path"],
         vocab_path=config["data"]["vocab_path"],
         device=device_str,
     )
-    print(f"Model loaded from epoch {checkpoint.get('epoch', '?')} "
-          f"(loss_mode={model.loss_mode}, t2e_weight={model.t2e_weight:g})")
+    labelled("Checkpoint", f"{config['checkpoint']['model_path']}: epoch {checkpoint.get('epoch', '?')} "
+                           f"(loss_mode={model.loss_mode}, t2e_weight={model.t2e_weight:g})")
 
     # Window floor: from the checkpoint, never from this config - the windows built here
     # have to match the geometry the model was trained on. Same lookup pipeline 05 uses.
@@ -85,6 +88,7 @@ def main(config_path: str):
     add_head_window = bool(ecfg.get("add_head_window", False))
     report_head_window(ecfg.get("start_from_end", True), add_head_window)
 
+    section("Input")
     cols = resolve_columns(config, parquet_path=ecfg["raw_parquet_path"])
     acols = resolve_anchor_columns(config, parquet_path=ecfg["anchors_path"])
     id_col, age_col = acols["id_col"], acols["age_col"]
@@ -115,6 +119,7 @@ def main(config_path: str):
     # The rows are written to out_path a chunk at a time as they are produced, never held
     # all at once; what comes back is the row count and embedding width for the sidecar.
     out_path = output_dir / "anchor_embeddings.parquet"
+    section("Embeddings")
     written = extract_anchor_grid_embeddings(
         model,
         parquet_path=ecfg["raw_parquet_path"],
@@ -133,7 +138,8 @@ def main(config_path: str):
     write_extraction_meta(output_dir, None, id_col=cols["id_col"],
                           max_seq_len=model.max_seq_len, use_time_abs=model.use_time_abs,
                           use_type=model.use_type, **settings, **written)
-    print(f"\nComplete! Saved {written['n_rows']} embedding rows -> {out_path}")
+    run_footer(start, f"{written['n_rows']:,} embedding rows -> {out_path.name} and "
+                      f"{EXTRACTION_META_FILE} in {output_dir}")
 
 
 def cli():
@@ -141,6 +147,7 @@ def cli():
     parser = argparse.ArgumentParser(description="Anchor-grid embedding extraction from MEDS input")
     parser.add_argument("--config", type=str, required=True, help="Path to the stage's YAML config")
     args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)   # every line reaches a job log when printed
     main(args.config)
 
 

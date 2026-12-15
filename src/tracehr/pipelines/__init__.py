@@ -16,17 +16,9 @@ Each stage is also a console command (see [project.scripts] in pyproject.toml):
     (all take --config PATH)
 
 and remains runnable as a module: `python -m tracehr.pipelines.train_model --config ...`.
-The six stages above are imported here.
+A stage module is imported when it is first used (not here), so `python -m` runs each one
+exactly once.
 """
-
-from . import (
-    train_model,
-    evaluate_model,
-    generate_tokens,
-    extract_embeddings,
-    outcome_probe_prediction,
-    finetune_model,
-)
 
 __all__ = [
     "train_model",

@@ -383,7 +383,8 @@ def _survival_eval(labels, preds, codes, small):
     """(figure, tables) of a survival split: observed Kaplan-Meier curves by predicted-risk
     group (tertiles of the risk score) on a fixed time grid, every step pooling MIN_PATIENTS
     patients' events, each curve stopping below MIN_PATIENTS at risk, with the numbers at risk
-    under the axis. Ordered, separated curves mean the risk score discriminates."""
+    under the axis. Ordered, separated curves mean the risk score discriminates; the legend's
+    title is the split's C-index (survival_metrics, as in test_metrics.json)."""
     columns = ["group", "time", "survival", "n_at_risk"]
     fig, ax = plt.subplots(figsize=(0.55 * FIG_WIDTH, 0.45 * FIG_WIDTH), constrained_layout=True)
     if small:
@@ -416,7 +417,8 @@ def _survival_eval(labels, preds, codes, small):
     ticks = np.linspace(0.0, x_max, 5)
     ax.set_xticks(ticks)
     ax.set(xlabel="Time from anchor (days)", ylabel="Survival probability", ylim=(0, 1.02), xlim=(0, x_max))
-    ax.legend(frameon=False)
+    cindex = survival_metrics(labels, preds)["cindex"]   # the C-index test_metrics.json reports
+    ax.legend(frameon=False, title=f"C-index = {cindex:.3f}")
     # Numbers at risk under the axis, only where the curve is shown (so each is >= MIN_PATIENTS)
     ax.text(0, -0.30, "At risk", transform=ax.transAxes, ha="right", fontsize=6)
     for row, (g, name, group_durations, end) in enumerate(drawn):

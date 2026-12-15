@@ -31,6 +31,7 @@ Next-token test metrics and the vocabulary token-embedding analysis are pipeline
 """
 
 import argparse
+import sys
 from pathlib import Path
 
 import yaml
@@ -39,15 +40,15 @@ from tracehr.dataset.column_mapping import resolve_columns
 from tracehr.dataset.meds_reader import load_event_times
 from tracehr.generation.model_io import load_checkpoint, save_metrics
 from tracehr.probing.window_floor import report_head_window, window_floor_from_checkpoint
-from tracehr.training.runtime import resolve_device
+from tracehr.training.runtime import labelled, resolve_device, run_footer, run_header, section
 
 
 def main(config_path: str):
     """Run the downstream comparison of every outcomes file in the yaml at config_path and
     write outcome_summary.json."""
-    # Imported lazily: tracehr/__init__.py imports the whole pipelines package, so a
-    # module-level import here would pull xgboost into EVERY tracehr import - and
-    # on macOS torch + xgboost together segfault the process (libomp).
+    start = run_header("05 outcome_probe_prediction", config_path)
+    # Imported lazily: a module-level import here would pull xgboost into every import of
+    # this module - and on macOS torch + xgboost together segfault the process (libomp).
     from tracehr.probing.embedding_outcome_prediction import (
         run_downstream_stage,
         summarize_downstream,
@@ -59,19 +60,19 @@ def main(config_path: str):
     ocfg = config["outcome"]
 
     device_str = resolve_device(config["hardware"]["device"])
-    print(f"Using device: {device_str}")
+    labelled("Device", device_str)
 
     output_dir = Path(ocfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print("\nLoading model...")
+    section("Model")
     model, checkpoint = load_checkpoint(
         checkpoint_path=config["checkpoint"]["model_path"],
         vocab_path=config["checkpoint"]["vocab_path"],
         device=device_str,
     )
-    print(f"Model loaded from epoch {checkpoint.get('epoch', '?')} "
-          f"(loss_mode={model.loss_mode}, t2e_weight={model.t2e_weight:g})")
+    labelled("Checkpoint", f"{config['checkpoint']['model_path']}: epoch {checkpoint.get('epoch', '?')} "
+                           f"(loss_mode={model.loss_mode}, t2e_weight={model.t2e_weight:g})")
 
     # Window floor: taken from the checkpoint, never from this config. Windowing here has to
     # match what the model was trained on, so the training value is the only correct one and
@@ -80,6 +81,7 @@ def main(config_path: str):
     report_head_window(ocfg.get("start_from_end", True), bool(ocfg.get("add_head_window", False)))
 
     # The input's column names, validated against its schema
+    section("Input")
     cols = resolve_columns(config, parquet_path=config["data"]["parquet_path"])
     # Each patient's rows are checked once; the readers leave out the rows and patients that
     # fail and compute time_age and time_abs from the timestamps (the anchors too)
@@ -98,7 +100,8 @@ def main(config_path: str):
 
     summary = {"downstream": summarize_downstream(results, tasks), "tasks": tasks}
     save_metrics(summary, output_dir / "outcome_summary.json")
-    print(f"\nOutcome summary saved to {output_dir / 'outcome_summary.json'}")
+    run_footer(start, f"{len(results)} outcome(s) -> outcome_summary.json and each outcome's results "
+                      f"in {output_dir}")
 
 
 def cli():
@@ -108,6 +111,7 @@ def cli():
     parser.add_argument("--config", type=str, required=True,
                         help="Path to the stage's YAML config")
     args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)   # every line reaches a job log when printed
     main(args.config)
 
 

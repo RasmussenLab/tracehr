@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from ..training.runtime import ProgressLog, batch_to_device, resolve_device
+from ..training.runtime import ProgressLog, batch_to_device, labelled, resolve_device
 
 
 @torch.no_grad()
@@ -223,20 +223,14 @@ def plot_evaluation_metrics(metrics: dict[str, float], out_png: str) -> None:
     plt.tight_layout()
     plt.savefig(out_png, dpi=300, bbox_inches='tight')
     plt.close()
-    print(f"Evaluation plot saved to {out_png}")
 
 
 def print_metrics(metrics: dict[str, float]) -> None:
     """Print the headline next-token test metrics (pipeline 02)."""
-    print("\n" + "="*60)
-    print("TEST SET EVALUATION RESULTS")
-    print("="*60)
-    print(f"Loss:         {metrics['loss']:.4f}")
-    print(f"Perplexity:   {metrics['perplexity']:.2f}")
-    print(f"Accuracy:     {metrics['accuracy']:.4f} ({metrics['accuracy']*100:.2f}%)")
-    print(f"Total Tokens: {metrics['total_tokens']:,}")
-    print(f"Total Batches: {metrics['total_batches']:,}")
-    print("="*60 + "\n")
+    labelled("Loss", f"{metrics['loss']:.4f}")
+    labelled("Perplexity", f"{metrics['perplexity']:.2f}")
+    labelled("Accuracy", f"{metrics['accuracy']:.4f}")
+    labelled("Scored", f"{metrics['total_tokens']:,} tokens in {metrics['total_batches']:,} batches")
 
 
 # ============================================================================ #
@@ -439,11 +433,11 @@ def print_target_splits(by_target: dict) -> None:
     """Print the by_target block: every group's share of the targets, then accuracy, top-5
     accuracy and MRR (and perplexity) of the model and of each reference predictor."""
     predictors = ["model", "context_copy", "unigram"]
-    print("=" * 60)
-    print("TEST METRICS BY TARGET (accuracy / top-5 / MRR, perplexity in brackets)")
-    print("=" * 60)
+    print("\nBy target (accuracy / top-5 / MRR, perplexity in brackets; groups without targets left out)")
     print(f"{'Group':<18}{'Share':>7}" + "".join(f"  {p:<28}" for p in predictors))
     for g, block in by_target.items():
+        if not block["tokens"]:
+            continue
         cells = []
         for p in predictors:
             m = block[p]
@@ -452,7 +446,6 @@ def print_target_splits(by_target: dict) -> None:
                 cell += f" ({m['perplexity']:.2f})"
             cells.append(f"  {cell:<28}")
         print(f"{g:<18}{block['share']:>7.1%}" + "".join(cells))
-    print("=" * 60 + "\n")
 
 
 def plot_target_splits(by_target: dict, out_stem) -> None:
@@ -485,4 +478,3 @@ def plot_target_splits(by_target: dict, out_stem) -> None:
         for suffix, kwargs in ((".png", {"dpi": PNG_DPI}), (".svg", {})):
             fig.savefig(out_stem.parent / f"{out_stem.name}{suffix}", bbox_inches="tight", **kwargs)
     plt.close(fig)
-    print(f"Breakdown by target saved to {out_stem}.png and {out_stem}.svg")

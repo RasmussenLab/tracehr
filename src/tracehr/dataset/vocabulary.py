@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
+from ..training.runtime import labelled, warn
 from .cohort import load_patient_id_filter
 from .meds_reader import check_patients, connect, event_source, register_ids, to_us, token_type_counts
 
@@ -213,16 +214,16 @@ def build_vocab(
         "max_preamble_len": int(max_preamble_len),
         "earliest_timestamp": earliest_timestamp.isoformat(),
     }
-    print(f"[INFO]: Vocab built with {stats['total_tokens']} tokens ({stats['num_special']} special, {stats['num_normal']} normal).")
-    print(f"[INFO]: Found {len(type_to_id)} type values ({num_types} ids including pad/missing).")
-    print(f"[INFO]: Front block: SOS/CON + up to {preamble_slots} sex/static token(s) "
-          f"(limit {int(max_preamble_len)} positions); birth token {birth!r}.")
+    labelled("Vocabulary", f"built: {stats['total_tokens']:,} tokens ({stats['num_special']} special, "
+                           f"{stats['num_normal']:,} codes), {len(type_to_id)} type values ({num_types} ids "
+                           f"including pad/missing), front block of up to {preamble_slots} sex/static "
+                           f"token(s) (limit {int(max_preamble_len)} positions), birth token {birth!r}")
     if absent:
-        print(f"[INFO]: Listed sex/static token(s) that no training patient has, in the vocabulary "
-              f"with untrained embeddings: {absent}")
+        warn("vocab", f"listed sex/static token(s) that no training patient has, in the vocabulary "
+                      f"with untrained embeddings: {absent}")
     if n_cut:
-        print(f"[INFO]: {n_cut} training patient(s) have more than {max_static} static tokens and "
-              f"keep the first {max_static} alphabetically.")
+        warn("vocab", f"{n_cut} training patient(s) have more than {max_static} static tokens and "
+                      f"keep the first {max_static} alphabetically.")
 
     # Save to json (reloadable)
     with open(output_path, "w", encoding="utf-8") as f:

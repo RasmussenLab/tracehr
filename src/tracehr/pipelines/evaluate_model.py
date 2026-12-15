@@ -14,6 +14,7 @@ Downstream outcome prediction from patient embeddings is a SEPARATE pipeline
 """
 
 import argparse
+import sys
 from pathlib import Path
 
 import yaml
@@ -29,7 +30,7 @@ from tracehr.generation.evaluation import (TargetSplitMetrics, evaluate_model, n
                                            plot_evaluation_metrics, plot_target_splits,
                                            print_metrics, print_target_splits)
 from tracehr.generation.model_io import load_checkpoint, save_metrics
-from tracehr.training.runtime import resolve_device
+from tracehr.training.runtime import labelled, resolve_device, run_footer, run_header, section
 
 
 def _streaming_test_dataset(config: dict, cols: dict, checkpoint: dict, model):
@@ -116,6 +117,7 @@ def _store_test_dataset(config: dict, model) -> NTPDataset:
 
 def main(config_path: str):
     """Evaluate the checkpoint named in the yaml at config_path on the test split."""
+    start = run_header("02 evaluate_model", config_path)
     with open(config_path) as f:
         config = yaml.safe_load(f)
 
@@ -131,7 +133,7 @@ def main(config_path: str):
 
     # Setup device
     device_str = resolve_device(config["hardware"]["device"])
-    print(f"Using device: {device_str}")
+    labelled("Device", device_str)
 
     # Create output directory
     ecfg = config["evaluation"]
@@ -139,19 +141,21 @@ def main(config_path: str):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Load model
-    print("\nLoading model...")
+    section("Model")
     model, checkpoint = load_checkpoint(
         checkpoint_path=config["checkpoint"]["model_path"],
         vocab_path=config["checkpoint"]["vocab_path"],
         device=device_str
     )
-    print(f"Model loaded from epoch {checkpoint.get('epoch', '?')}")
-    if checkpoint.get("val_loss") is not None:
-        print(f"Training val loss: {checkpoint['val_loss']:.4f}")
+    labelled("Checkpoint", f"{config['checkpoint']['model_path']}: epoch {checkpoint.get('epoch', '?')}"
+             + (f", val loss {checkpoint['val_loss']:.4f}" if checkpoint.get("val_loss") is not None else ""))
+    # The loss is reported with the T2E weight the model was trained with (part of its config)
+    if model.t2e_pred:
+        labelled("T2E", f"the loss includes the gap loss at the trained weight {model.t2e_weight:g}")
 
     # Test windows: streamed on the fly from the MEDS input (as in training's streaming
     # mode), or read from a prebuilt window store (data.test_npz)
-    print("\nLoading test data...")
+    section("Input")
     event_times = None   # the run's checked rows: loaded for streaming, else for the token analysis
     if config["data"].get("streaming", False):
         test_dataset, event_times = _streaming_test_dataset(config, cols, checkpoint, model)
@@ -165,16 +169,15 @@ def main(config_path: str):
         pin_memory=config["hardware"]["pin_memory"],
         collate_fn=collate_fn,
     )
-    print(f"Test set: {len(test_dataset)} sequences, {len(test_loader)} batches")
+    labelled("Test windows", f"{len(test_dataset):,} ("
+             + ("streamed from the MEDS input" if config["data"].get("streaming", False)
+                else config["data"]["test_npz"]) + ")")
 
     # The breakdown of the test metrics by target, with the context-copy and unigram references
     stoi, _, stats = load_vocab(config["checkpoint"]["vocab_path"])
     target_splits = TargetSplitMetrics(int(stoi["<UNK>"]), never_target_ids(stats), len(stoi))
 
-    # The loss is reported with the T2E weight the model was trained with (part of its config)
-    if model.t2e_pred:
-        print(f"Reporting loss with trained t2e_weight={model.t2e_weight}")
-    print("\nEvaluating model...")
+    section("Test metrics")
     metrics = evaluate_model(model, test_loader, device=device_str, show_progress=True,
                              target_splits=target_splits)
 
@@ -205,6 +208,7 @@ def main(config_path: str):
     # file). Lands under the SAME evaluation.output_dir.
     if token_analysis:
         from tracehr.generation.token_analysis import analyze_token_embeddings
+        section("Token embeddings")
         if event_times is None:
             event_times = load_event_times(config["data"]["parquet_path"], cols,
                                            config["checkpoint"]["vocab_path"])
@@ -214,7 +218,8 @@ def main(config_path: str):
             top_k=ecfg.get("token_top_k", 10),
             tok_col=cols["tok_col"], type_col=cols["type_col"], event_times=event_times)
 
-    print(f"\nAll results saved to {output_dir}")
+    run_footer(start, f"test loss {metrics['loss']:.4f}, perplexity {metrics['perplexity']:.2f}, "
+                      f"accuracy {metrics['accuracy']:.4f} -> results in {output_dir}")
 
 
 def cli():
@@ -222,6 +227,7 @@ def cli():
     parser = argparse.ArgumentParser(description="Evaluate trained NTPTransformer on test set")
     parser.add_argument("--config", type=str, required=True, help="Path to evaluation configuration file")
     args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)   # every line reaches a job log when printed
     main(args.config)
 
 

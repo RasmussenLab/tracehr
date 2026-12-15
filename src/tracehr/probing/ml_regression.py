@@ -15,7 +15,7 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import GroupKFold, KFold
 from sklearn.preprocessing import StandardScaler
 
-from .cross_validation import cross_validate_sklearn, cross_validate_xgboost, print_cv_header
+from .cross_validation import cross_validate_sklearn, cross_validate_xgboost
 
 # The regression metrics every cross-validation fold records, in this order
 CV_METRICS = ("r2", "mae", "mse")
@@ -97,7 +97,6 @@ def cross_validate_sklearn_regressor(
 ) -> tuple[object, StandardScaler | None, dict[str, list[float]]]:
     """k-fold CV of a scikit-learn regressor (folds grouped by patient when groups is given),
     then a refit on all rows. Returns (regressor, scaler, cv_metrics)."""
-    print_cv_header(model_name, n_folds)
     return cross_validate_sklearn(
         reg, X, y, model_name, _kfolds(X, y, n_folds, random_state, groups),
         predict=_predict, fold_metrics=regression_metrics, metric_keys=CV_METRICS,
@@ -112,13 +111,15 @@ def cross_validate_xgboost_regressor(
     num_boost_round: int = 2000,
     early_stopping_rounds: int = 30,
     random_state: int = 42,
-    groups: np.ndarray | None = None
+    groups: np.ndarray | None = None,
+    model_name: str = "XGBoost"
 ) -> tuple[xgb.Booster, dict[str, list[float]]]:
     """k-fold CV of an XGBoost regressor, then a refit on all rows. The inner
-    cross-validation is not stratified: a continuous target cannot be."""
-    print_cv_header("XGBoost", n_folds)
+    cross-validation is not stratified: a continuous target cannot be. model_name names the
+    arm's printed line."""
     return cross_validate_xgboost(
-        X, y, y, params.copy(), _kfolds(X, y, n_folds, random_state, groups), stratify=None,
+        X, y, y, params.copy(), _kfolds(X, y, n_folds, random_state, groups),
+        model_name=model_name, stratify=None,
         fold_metrics=regression_metrics, metric_keys=CV_METRICS, headline=("r2", "R2"),
         n_folds=n_folds, num_boost_round=num_boost_round,
         early_stopping_rounds=early_stopping_rounds, random_state=random_state, groups=groups)

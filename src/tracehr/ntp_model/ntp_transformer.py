@@ -538,52 +538,34 @@ class NTPTransformer(nn.Module):
         return self.token_loss.summary()
 
     def rope_summary(self) -> str:
-        """Human-readable report of the resolved rotary ladder (data-dependent decision)."""
-        human = _human_days
-
+        """One-line report of the resolved rotary ladder (data-dependent decision): each
+        block's mode, number of wavelengths and their range, and the history Age-RoPE spans
+        without wrapping."""
         def ladder(n_dims: int, base: float, unit: float) -> list:
             """The wavelengths of one rotary block, in the given unit."""
             n = n_dims // 2
             return [2.0 * math.pi * (base ** (j / n)) * unit for j in range(n)]
 
-        hd, lines = self._rope_head_dim, []
-        lines.append(f"[rope] mode={self.rope_mode} head_dim={hd} ({hd // 2} pairs)")
+        parts = []
         if self._rope_index_dims:
             waves = ladder(self._rope_index_dims, self.rope_base, 1.0)
-            lines.append(
-                f"[rope]   index dims 0-{self._rope_index_dims - 1} "
-                f"({self._rope_index_dims // 2} pairs, base={self.rope_base:.4g}): "
-                + ", ".join(f"{w:.3g}" for w in waves) + " tokens"
-            )
+            parts.append(f"index, {len(waves)} wavelengths from {waves[0]:.3g} to {waves[-1]:.3g} tokens")
         if self._rope_time_dims:
             waves = ladder(self._rope_time_dims, self._rope_time_base, self.rope_time_scale_days)
-            lines.append(
-                f"[rope]   age   dims {self._rope_index_dims}-{hd - 1} "
-                f"({self._rope_time_dims // 2} pairs, base={self._rope_time_base:.4g}): "
-                + ", ".join(human(w) for w in waves)
-            )
-            # Derived, not hardcoded: the ladder reaches 2x this span before wrapping, and
-            # both numbers move if the config's ends are ever changed.
-            lines.append(
-                f"[rope]   Age ladder reaches {self.rope_time_max_days:.0f} days "
-                f"({self.rope_time_max_days / DAYS_PER_YEAR:.0f} y) - spans up to "
-                f"{self.rope_time_max_days / 2 / DAYS_PER_YEAR:.0f} y of history without wrap"
-            )
-        if self.rope_mode == "age":
-            lines.append(
-                "[rope]   NOTE: same-Age events receive identical RoPE positions; their "
-                "ordering is carried only by the causal mask"
-            )
-        return "\n".join(lines)
+            # Derived, not hardcoded: the ladder reaches 2x this span before wrapping
+            parts.append(f"age, {len(waves)} wavelengths from {_human_days(waves[0])} to "
+                         f"{_human_days(waves[-1])}; {self.rope_time_max_days / 2 / DAYS_PER_YEAR:.0f} y "
+                         f"of history without wrap")
+        return " + ".join(parts)
 
     def time2vec_summary(self) -> str:
-        """Human-readable report of the Time2Vec periods (the first is the time of day)."""
+        """One-line report of the Time2Vec periods (the first is the time of day)."""
         if self.time_emb is None:
-            return "[time2vec] off (use_time_age and use_time_abs are both false)"
+            return "off (use_time_age and use_time_abs are both false)"
         t2v = self.time_emb.time_age if self._dual_time else self.time_emb
         periods = (2 * math.pi * t2v.time_scale / t2v.W).tolist()           # DAYS
-        return (f"[time2vec] {len(periods)} periods: " + ", ".join(_human_days(p) for p in periods)
-                + (" (first = time of day)" if self.time_daily_cycle else ""))
+        return (f"{len(periods)} periods from {_human_days(periods[0])} to {_human_days(periods[-1])}"
+                + (" (the first is the time of day)" if self.time_daily_cycle else ""))
 
     def _t2e_log_rate(self, logits: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         """Coupled competing-risks log(lambda) [B, T] in float32.
@@ -614,7 +596,7 @@ class NTPTransformer(nn.Module):
             out = self({k: v for k, v in batch.items() if k != "labels"})
             mask = (batch["labels"] != -100) & (batch["time_deltas"] >= 0)
             if not bool(mask.any()):
-                return "[t2e] interval offsets left at 0: the calibration batch has no scored gap"
+                return "interval offsets left at 0: the calibration batch has no scored gap"
             log_rate = self._t2e_log_rate(out["logits"], out["hidden_states"])[mask]
             deltas = batch["time_deltas"][mask]
             if not (torch.isfinite(log_rate).all() and torch.isfinite(deltas).all()):
@@ -626,7 +608,7 @@ class NTPTransformer(nn.Module):
             counts = torch.bincount(intervals.cpu(), minlength=len(T2E_INTERVAL_NAMES)).tolist()
             shares = ", ".join(f"{name} {n / intervals.numel():.3f}"
                                for name, n in zip(T2E_INTERVAL_NAMES, counts))
-            return (f"[t2e] interval offsets calibrated on {intervals.numel():,} gaps (shares "
+            return (f"interval offsets calibrated on {intervals.numel():,} gaps (shares "
                     f"{shares}): interval NLL {before:.4f} -> {after:.4f} (token logits untouched)")
         finally:
             self.train(was_training)

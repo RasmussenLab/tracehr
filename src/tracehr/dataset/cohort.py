@@ -9,6 +9,7 @@ from collections.abc import Iterable
 import numpy as np
 import pandas as pd
 
+from ..training.runtime import labelled
 from .meds_reader import days_between
 
 # The anchors table's survival duration in days, computed by load_anchors from the anchor
@@ -63,7 +64,7 @@ def load_anchors(path: str, id_col: str, age_col: str,
     outcome_cols = [c for c in outcome_cols if c is not None]
     read = [id_col, timestamp_col, *outcome_cols] + ([censor_timestamp_col] if censor_timestamp_col else [])
     df = pd.read_parquet(path, columns=read)
-    print(f"Anchors: {len(df):,} rows read from {path}")
+    labelled("Anchors", f"{len(df):,} rows read from {path}")
     df = _anchor_ages_from_timestamps(df, path, id_col, age_col, timestamp_col, event_times,
                                       censor_timestamp_col)
     if outcome_cols:
@@ -79,8 +80,8 @@ def load_anchors(path: str, id_col: str, age_col: str,
         print(f"  dropped {n_dup:,} duplicate ({id_col}, {age_col}) row(s), keeping the first")
         df = df.drop_duplicates([id_col, age_col])
     per_patient = df[id_col].value_counts()
-    print(f"  kept {len(df):,} rows: {len(per_patient):,} patients, "
-          f"{int((per_patient > 1).sum()):,} of them with more than one anchor")
+    labelled("  kept", f"{len(df):,} rows: {len(per_patient):,} patients, "
+                       f"{int((per_patient > 1).sum()):,} of them with more than one anchor")
     return df.reset_index(drop=True)
 
 

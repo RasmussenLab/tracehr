@@ -16,6 +16,7 @@ the job's CPUs and a spill folder of its own.
 
 import glob
 import os
+import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from torch.utils.data import get_worker_info
+
+from ..training.runtime import format_duration, labelled, warn
 
 # time_abs counts days from this moment; births before it are dropped, so no event has a
 # negative time_abs. A new vocabulary records this value, and every later run uses the
@@ -98,15 +101,6 @@ def parquet_id_class(parquet_path, id_col):
     finally:
         con.close()
     return _duck_type_class(desc[0][1]) if desc else None
-
-
-def warn_precluster(name: str) -> None:
-    """One-time hint that the parquet should be clustered by patient id."""
-    if name in _WARNED:
-        return
-    _WARNED.add(name)
-    print(f"[meds-reader] For fast reads, cluster {name} by patient id "
-          f"(ORDER BY id, time, as MEDS shards are). Unsorted is correct but slower.")
 
 
 # ============================================================================ #
@@ -381,6 +375,7 @@ def load_event_times(parquet_path, cols, vocab_path) -> EventTimes:
     """
     # Imported here: vocabulary.py builds on this module (its queries read the event view).
     from .vocabulary import load_vocab
+    start = time.perf_counter()
     _, itos, stats = load_vocab(vocab_path)
     birth = stats.get("birth_token")
     if not birth or "earliest_timestamp" not in stats:
@@ -391,9 +386,9 @@ def load_event_times(parquet_path, cols, vocab_path) -> EventTimes:
     static = [itos[int(i)] for i in stats.get("static_token_ids", [])]
     origin = datetime.fromisoformat(stats["earliest_timestamp"])
     if origin != EARLIEST_TIMESTAMP:
-        print(f"[event-times] NOTICE: {vocab_path} was built with EARLIEST_TIMESTAMP "
-              f"{origin:%Y-%m-%d %H:%M}, not this module's {EARLIEST_TIMESTAMP:%Y-%m-%d %H:%M}; "
-              f"the vocabulary's value is used. Rebuild the vocabulary to use the new one.")
+        warn("event-times", f"{vocab_path} was built with EARLIEST_TIMESTAMP "
+                            f"{origin:%Y-%m-%d %H:%M}, not this module's {EARLIEST_TIMESTAMP:%Y-%m-%d %H:%M}; "
+                            f"the vocabulary's value is used. Rebuild the vocabulary to use the new one.")
     event_times, per_patient, (n_rows, no_id, no_tok) = check_patients(
         parquet_path, cols, birth, sex, static, to_us(origin))
 
@@ -406,8 +401,8 @@ def load_event_times(parquet_path, cols, vocab_path) -> EventTimes:
     n_untimed = int(np.sum(per_patient["n_untimed"].to_numpy()))
     left = [(no_id, "without a patient id"), (no_tok, "without a token"),
             (n_untimed, "with a null timestamp that are not sex or static tokens")]
-    print(f"[event-times] input {parquet_path} ({len(parquet_files(parquet_path))} file(s)): "
-          f"{n_rows:,} rows, {per_patient.num_rows:,} patients")
+    labelled("MEDS input", f"{parquet_path}: {len(parquet_files(parquet_path)):,} file(s), "
+                           f"{n_rows:,} rows, {per_patient.num_rows:,} patients")
     if any(n for n, _ in left):
         print("  rows left out: " + ", ".join(f"{n:,} {why}" for n, why in left if n))
     if is_bad.any():
@@ -420,8 +415,8 @@ def load_event_times(parquet_path, cols, vocab_path) -> EventTimes:
         for why, f in list(zip(reasons, flags))[2:]:
             if f.any():
                 print(f"    {why}: {int(f.sum()):,}, e.g. {pids.filter(pa.array(f)).to_pylist()[:5]}")
-    print(f"  {int(np.sum(kept['n_birth'].to_numpy())):,} birth rows ({birth}) used as the clock "
-          f"origin, not as tokens")
+    labelled("  birth rows", f"{int(np.sum(kept['n_birth'].to_numpy())):,} ({birth}), used as each "
+                             f"patient's time origin, not as tokens")
     slots, max_static = int(stats["preamble_slots"]), int(stats["max_preamble_len"]) - 2
     # Each kept patient's front block, by extract_preamble_tokens' rule: one sex token when
     # S >= 1, then the alphabetically first static tokens that fit
@@ -430,8 +425,8 @@ def load_event_times(parquet_path, cols, vocab_path) -> EventTimes:
     static_kept = np.minimum(n_static, np.maximum(0, np.minimum(max_static, slots - sex_kept)))
     k = sex_kept + static_kept
     counts = ", ".join(f"{v}: {c:,}" for v, c in zip(*np.unique(k, return_counts=True)))
-    print(f"  front block: SOS/CON + up to {slots} sex/static token(s) (limit "
-          f"{stats['max_preamble_len']} positions); tokens per patient: {counts or 'none'}")
+    labelled("  front block", f"start token + up to {slots} sex/static token(s) (limit "
+                              f"{stats['max_preamble_len']} positions); tokens per patient: {counts or 'none'}")
     for n, what in (
             (int((n_sex > 1).sum()), "more than one sex token: {:,} patient(s), the first "
                                      "alphabetically is used"),
@@ -442,7 +437,8 @@ def load_event_times(parquet_path, cols, vocab_path) -> EventTimes:
         if n:
             print("    " + what.format(n))
     rows_kept = int(np.sum(kept["n_rows"].to_numpy() - kept["n_birth"].to_numpy() - kept["n_untimed"].to_numpy()))
-    print(f"  kept: {kept.num_rows:,} patients, {rows_kept:,} rows")
+    labelled("  kept", f"{kept.num_rows:,} patients, {rows_kept:,} rows "
+                       f"(checked in {format_duration(time.perf_counter() - start)})")
     if kept.num_rows == 0:
         raise ValueError(f"No patient in {parquet_path} has usable data; see above.")
     return event_times
@@ -636,6 +632,7 @@ def connect():
     n = worker.num_workers if worker is not None else 1
     cpus = _cpu_count(int(con.execute("SELECT current_setting('threads')").fetchone()[0]))
     con.execute(f"SET threads = {max(1, cpus // n)}")
+    con.execute("SET enable_progress_bar = false")   # its redrawn bar garbles job logs
     if n > 1:
         total = _memory_bytes(con.execute("SELECT current_setting('memory_limit')").fetchone()[0])
         if total is not None:
@@ -652,13 +649,13 @@ def _report_settings(con, root, cpus) -> None:
         return
     _WARNED.add("duckdb")
     memory = con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
-    print(f"[duckdb] memory limit {memory} and {cpus} CPUs, both shared equally by the "
-          f"DataLoader workers; spill in {root}")
+    labelled("DuckDB", f"{duckdb.__version__}: memory limit {memory} and {cpus} CPUs (divided "
+                       f"equally between DataLoader workers, if any); spill in {root}")
     left = [e.path for e in os.scandir(root) if e.is_dir()] if os.path.isdir(root) else []
     if left:
         size = sum(os.path.getsize(os.path.join(d, f)) for p in left for d, _, fs in os.walk(p) for f in fs)
-        print(f"[duckdb] WARNING: {root} holds {len(left)} folder(s) ({size / 1e9:.1f} GB) from a killed "
-              f"run or a job still running here; delete them by hand once no job runs in this folder.")
+        warn("duckdb", f"{root} holds {len(left)} folder(s) ({size / 1e9:.1f} GB) from a killed "
+                       f"run or a job still running here; delete them by hand once no job runs in this folder.")
 
 
 def stream_patient_sequences(parquet_path, id_col, tok_col, time_age_col,

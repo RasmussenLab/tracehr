@@ -453,6 +453,5 @@ def write_rollout_metrics(gen_df: pd.DataFrame, stoi: dict[str, int], stats: dic
     if metrics["times"] is not None:
         figures.append(("generation_times", plot_times))
     for name, plot in figures:
-        drawn = plot(metrics, output_dir / name)
-        print(f"{name}: " + (f"saved to {output_dir / name}.png and .svg" if drawn else
-                             f"not drawn (no group of at least {MIN_PATIENTS} patients to show)"))
+        if not plot(metrics, output_dir / name):
+            print(f"{name}: not drawn (no group of at least {MIN_PATIENTS} patients to show)")

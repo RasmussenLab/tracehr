@@ -5,6 +5,7 @@ plots."""
 
 import json
 import math
+import time
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -19,8 +20,11 @@ from ..training.plots import plot_all_batch_losses
 from ..training.runtime import (
     ProgressLog,
     batch_to_device,
+    format_duration,
+    labelled,
     prune_epoch_checkpoints,
     resolve_device,
+    warn,
 )
 from .finetune_plots import plot_training_curves
 from .outcome_evaluation import evaluate_outcome
@@ -60,8 +64,8 @@ class _RunState:
     def monitor_loss_instead(self) -> None:
         """Monitor the val loss for the rest of the run (the task's metric is undefined on
         this split), and say so."""
-        print(f"  WARNING: val {self.monitor_key} is undefined on this split — monitoring "
-              f"val loss instead for the rest of the run.")
+        warn("finetune", f"val {self.monitor_key} is undefined on this split — monitoring "
+                         f"val loss instead for the rest of the run.")
         self.monitor_key, self.monitor_mode = "loss", "min"
 
 
@@ -248,7 +252,6 @@ def _save_epoch(state: _RunState, model, val_metrics: dict, val_score: float, *,
             "vocab_fingerprint": vocab_fingerprint,
             "config": config,
         }, output_dir / "best_model.pt")
-        print(f"  Saved best model ({state.monitor_key}: {state.best_score:.4f})")
     else:
         state.patience_counter += 1
 
@@ -277,7 +280,7 @@ def _save_epoch(state: _RunState, model, val_metrics: dict, val_score: float, *,
                          output_dir / "training_curves")
     plot_all_batch_losses(history["all_batch_losses"], str(output_dir / "all_batch_losses.png"),
                           title="Fine-tuning Loss per Batch (All Epochs)",
-                          epoch_labels="legend", announce=False)
+                          epoch_labels="legend")
 
 
 def finetune(
@@ -364,6 +367,7 @@ def finetune(
             state.optimizer, state.scheduler = build(num_epochs - unfreeze_after_epochs, do_warmup=False)
             print(f"[finetune] phase 2: backbone unfrozen (backbone_lr={backbone_lr:g})")
 
+        epoch_start = time.perf_counter()
         avg_train_loss, batch_losses = _train_epoch(
             model, train_loader, state, device=device, grad_clip=grad_clip,
             show_progress=show_progress, epoch=epoch, num_epochs=num_epochs)
@@ -373,8 +377,13 @@ def finetune(
         val_metrics, val_score = _validate_epoch(model, val_loader, state, device=device, task=task)
         history["val_loss"].append(val_metrics["loss"])
         history["val_score"].append(val_score)
-        print(f"Epoch {epoch+1}/{num_epochs} | Train Loss: {avg_train_loss:.4f} | "
-              f"Val Loss: {val_metrics['loss']:.4f} | Val {state.monitor_key}: {val_score:.4f}")
+        # _save_epoch saves best_model.pt exactly when this holds
+        saved_best = bool(output_dir) and state.is_better(val_score, state.best_score)
+        labelled(f"Epoch {epoch + 1}/{num_epochs}",
+                 f"train loss {avg_train_loss:.4f} | val loss {val_metrics['loss']:.4f}  "
+                 f"{state.monitor_key} {val_score:.4f} | "
+                 f"{format_duration(time.perf_counter() - epoch_start)}"
+                 + (" | best, saved" if saved_best else ""))
 
         if output_dir:
             _save_epoch(state, model, val_metrics, val_score, epoch=epoch,
@@ -386,5 +395,4 @@ def finetune(
             print(f"Early stopping after {epoch+1} epochs (no {state.monitor_key} improvement for {early_stopping_patience} epochs)")
             break
 
-    print("Fine-tuning completed!")
     return history

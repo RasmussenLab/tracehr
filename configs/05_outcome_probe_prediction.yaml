@@ -1,14 +1,18 @@
 # configs/05_outcome_probe_prediction.yaml
 #
 # Downstream outcome prediction: the trained model is a frozen feature extractor. One
-# embedding per patient at a time anchor, then three models compared: Embedding->linear,
-# [Sex, last-token Age]->linear, bag-of-words->XGBoost (per-token counts over the patient's
-# FULL truncated history; special tokens always excluded). Train set = original train+val
-# patients, test = original test.
+# embedding per anchor, then six models compared (demographics = [Sex, last-token Age]):
+#   demographics -> linear
+#   embedding -> linear, embedding + demographics -> linear
+#   embedding -> XGBoost, embedding + demographics -> XGBoost
+#   bag-of-words + demographics -> XGBoost (per-token counts over the patient's FULL truncated
+#     history; special tokens always excluded)
+# Train set = original train+val patients, test = original test.
 #
 # The task is autodetected per outcomes file from its target column and printed: a 0/1
 # target gives classification (LogReg/XGBoost-logistic, AUROC/AUPRC/F1), any other numeric
-# target gives regression (Ridge/XGBoost-squarederror, R2/MAE/MSE). No key to set.
+# target gives regression (Ridge/XGBoost-squarederror, R2/MAE/MSE). Survival (CoxPH/XGBoost-cox,
+# C-index) is selected by setting anchor_columns.censor_timestamp_col.
 #
 # Everything runs from the MEDS input - it is encoded inside DuckDB on the fly, so no
 # pre-encoded input is needed.
@@ -50,7 +54,7 @@ outcome:
   start_from_end: true       # right-align windows at the sequence end; the earliest window may be shorter
   add_head_window: false     # right-aligned only. A head span narrower than the training floor is dropped; false leaves those oldest tokens in NO window (they still reach bag-of-words), true prepends a full-width [0:K) window to cover them. True re-reads up to K-1 tokens the next window already holds and combine_windows weights that near-duplicate like a real window, so false is the default. Part of the window store's staleness check.
   time_before_event: 0       # days subtracted from the anchor before truncation (cutoff = anchor - time_before_event)
-  remove_cutoff_token: false # true keeps events with time_age < cutoff (the anchor event is dropped); false keeps time_age <= cutoff (the anchor event stays in the input - the anchor must then be the prediction time, or the outcome event leaks in)
+  remove_cutoff_token: true  # true keeps events with time_age < cutoff (the anchor event is dropped); false keeps time_age <= cutoff (the anchor event stays in the input - the anchor must then be the prediction time, or the outcome event leaks in)
 
   # Embedding (free to vary without rebuilding the store)
   pooling: "last"                      # within-window token pooling: mean | max | last | combined

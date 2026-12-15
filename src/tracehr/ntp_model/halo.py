@@ -482,37 +482,21 @@ class HALOTokenLoss(nn.Module):
         return (self.centroids,)
 
     def summary(self) -> str:
-        """What the fixed settings RESOLVE TO for this run's d_model and vocabulary."""
+        """What the fixed settings RESOLVE TO for this run's d_model and vocabulary: one line,
+        and a warning line when self-distillation is on (its soft targets can collapse)."""
         gamma = self.gamma().item()
         bias = self.abstain_bias().item()
-        centroid_r_sq = self.centered_centroids().detach().float().pow(2).mean(-1).mean().item()
-        lines = [
-            f"[loss] {self.loss_name}: distance-to-centroid objective "
-            f"(port of github.com/4rtemi5/halo)",
-            f"[loss]   gamma {gamma:.4g} (init {self.gamma_init:.4g}; "
-            + (f"learned on a log scale x{GAMMA_LOG_SCALE:g}, gradient x{GAMMA_GRAD_SCALE:g} "
-               f"so it cannot dominate the grad-norm clip)" if LEARN_GAMMA else "frozen)")
-            + f", r_sq_target {self.r_sq_target:.4f}",
-            f"[loss]   abstain bias {bias:+.4g} (derived {self.abstain_bias_init:+.4g} at init, "
-            f"scales with gamma): abstain outscores the nearest token when the origin is "
-            f"closer than its centroid by {abs(self.abstain_bias_init) / self.gamma_init:.3g} "
-            f"(mean sq. distance), at every gamma",
-            f"[loss]   DISTILL={DISTILL}, LABEL_SMOOTHING={LABEL_SMOOTHING:.3g}, "
-            f"DISTILL_TEMPERATURE={DISTILL_TEMPERATURE:.3g} (fixed in ntp_model/halo.py); "
-            f"one shared centroid table at mean r_sq {centroid_r_sq:.3g}, input view x"
-            f"{INPUT_EMBEDDING_SCALE:g}",
-            "[loss]   token_loss is not a cross-entropy; compare runs on perplexity and "
-            "accuracy, which are computed from the predictive distribution.",
-        ]
-        if DISTILL:
-            # gamma/DISTILL_TEMPERATURE sets the teacher's sharpness. The true class is pinned
-            # to 0.0 (the max of a tensor that is everywhere <= 0) while every other class
-            # sits at -gamma*r_sq/T, so the soft targets collapse to one-hot unless that
-            # ratio is O(1/r_sq). At the reference's settings it is ~200.
-            ratio = gamma / DISTILL_TEMPERATURE
-            lines.append(
-                f"[loss]   NOTE: gamma/DISTILL_TEMPERATURE = {ratio:.0f}, so the off-target "
-                f"teacher weights are exp(-{ratio:.0f}*r_sq) and the soft targets can "
-                f"approach or underflow to one-hot. Watch the per-epoch offtarget_mass: a "
-                f"reading of 0 means self-distillation is currently inert, not broken.")
-        return "\n".join(lines)
+        line = (f"{self.loss_name}: distance to centroid (port of github.com/4rtemi5/halo), gamma "
+                f"{gamma:.4g} ({'learned' if LEARN_GAMMA else 'frozen'}, init {self.gamma_init:.4g}), "
+                f"abstain bias {bias:+.4g}; token_loss is not a cross-entropy: compare runs on "
+                f"perplexity and accuracy")
+        if not DISTILL:
+            return line
+        # gamma/DISTILL_TEMPERATURE sets the teacher's sharpness. The true class is pinned
+        # to 0.0 (the max of a tensor that is everywhere <= 0) while every other class
+        # sits at -gamma*r_sq/T, so the soft targets collapse to one-hot unless that
+        # ratio is O(1/r_sq). At the reference's settings it is ~200.
+        ratio = gamma / DISTILL_TEMPERATURE
+        return (f"{line}\nWARNING [loss] gamma/DISTILL_TEMPERATURE = {ratio:.0f}: the self-distillation "
+                f"soft targets can collapse to one-hot; an epoch's offtarget_mass of 0 means "
+                f"self-distillation is inert, not broken")

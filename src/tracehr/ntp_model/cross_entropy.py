@@ -165,6 +165,5 @@ class CrossEntropyTokenLoss(nn.Module):
 
     def summary(self) -> str:
         """One-line report of the resolved objective, printed once per run at startup."""
-        return (f"[loss] {self.loss_name}: mean next-token cross-entropy over "
-                f"V={self.vocab_size} tokens (ignore_index=-100), scorer tied to the "
-                f"token embedding")
+        return (f"{self.loss_name}: next-token cross-entropy over {self.vocab_size:,} tokens, "
+                f"scorer tied to the token embedding")

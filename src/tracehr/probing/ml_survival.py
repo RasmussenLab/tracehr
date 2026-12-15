@@ -24,7 +24,7 @@ from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
 from ..finetuning.survival_core import split_survival_labels, survival_metrics
-from .cross_validation import cross_validate_sklearn, cross_validate_xgboost, print_cv_header
+from .cross_validation import cross_validate_sklearn, cross_validate_xgboost
 
 # The survival metric every cross-validation fold records
 CV_METRICS = ("cindex",)
@@ -237,7 +237,6 @@ def cross_validate_sklearn_survival(
     """k-fold CV of a scikit-learn-compatible survival model (folds stratified on the event,
     grouped by patient when groups is given), then a refit on all rows. Returns
     (model, scaler, cv_metrics)."""
-    print_cv_header(model_name, n_folds)
     return cross_validate_sklearn(
         est, X, y, model_name, _event_folds(X, y, n_folds, random_state, groups),
         predict=_predict, fold_metrics=survival_metrics, metric_keys=CV_METRICS,
@@ -252,15 +251,14 @@ def cross_validate_xgboost_survival(
     num_boost_round: int = 2000,
     early_stopping_rounds: int = 30,
     random_state: int = 42,
-    groups: np.ndarray | None = None
+    groups: np.ndarray | None = None,
+    model_name: str = "XGBoost"
 ) -> tuple[xgb.Booster, dict[str, list[float]]]:
     """k-fold CV of an XGBoost survival:cox model, then a refit on all rows. survival:cox
     reads one signed label column (to_signed_labels); the inner cross-validation folds
     balance on the event indicator, the quantity the outer folds stratify on. The booster
     predicts the hazard ratio exp(margin), monotone in the risk score, so the C-index is
-    unaffected by the exponential."""
-    print_cv_header("XGBoost", n_folds)
-
+    unaffected by the exponential. model_name names the arm's printed line."""
     params = params.copy()
 
     # survival:cox reads one signed column: +t for an event, -t for a censored row.
@@ -269,6 +267,6 @@ def cross_validate_xgboost_survival(
 
     return cross_validate_xgboost(
         X, y, signed, params, _event_folds(X, y, n_folds, random_state, groups),
-        stratify=all_events, fold_metrics=survival_metrics, metric_keys=CV_METRICS,
+        model_name=model_name, stratify=all_events, fold_metrics=survival_metrics, metric_keys=CV_METRICS,
         headline=("cindex", "C-index"), n_folds=n_folds, num_boost_round=num_boost_round,
         early_stopping_rounds=early_stopping_rounds, random_state=random_state, groups=groups)

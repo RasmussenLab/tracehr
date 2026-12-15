@@ -78,8 +78,11 @@ and the intervals between them.
   multiclass outcomes additionally by fine-tuning (pipeline 06). Pipeline 05 compares the
   embeddings with demographics-only and bag-of-words XGBoost baselines on identical
   cross-validation folds and test set.
-- **Interpretability.** Integrated gradients attribute generated events and
-  fine-tuned predictions to past events. Occlusion analysis which drops one event at a time is also used to explain generations. Finetuning pipeline also summarises the attention of its prediction readout, and the model evaluation pipeline analyses the learned token embeddings.
+- **Interpretability.** The next-event prediction at the anchor (pipeline 03) and the
+  fine-tuned test predictions (pipeline 06) are explained with [Captum](https://captum.ai/):
+  integrated gradients for codes and, when Time2Vec is used, event times; occlusion of codes
+  and of time windows; and readout attention. Faithfulness checks are included, and cohort
+  summaries pool at least five patients. Pipeline 02 analyses the learned token embeddings.
 - **Data integrity.** Patient-level splits are preserved from pretraining to fine-tuning,
   cross-validation is grouped by patient, every patient record is validated with exclusions
   reported, and runs are seeded.
@@ -177,15 +180,24 @@ tracehr-finetune  --config my_configs/06_finetune_model.yaml
 | --- | --- | --- |
 | **01** `tracehr-train` | Pretrains the transformer on next-event prediction, optionally with a time-to-event objective. | `best_model.pt`, `latest.pt`, `vocabulary.json`, `training_history.json`, training curves |
 | **02** `tracehr-evaluate` | Evaluates the model on the test set (loss, perplexity, accuracy, top-k accuracy, mean reciprocal rank, and time-to-event error where applicable) and analyses the learned token embeddings. | `test_metrics.json`, `test_metrics.png`, `test_metrics_by_target.png`, `token_embeddings/` |
-| **03** `tracehr-generate` | Truncates each history at its anchor and generates the next 1–20 events autoregressively, comparing them with the observed continuation; optional attribution of each generated event. | `generations.parquet`, `test_metrics_by_target.png`, optional `explainability/` |
+| **03** `tracehr-generate` | Truncates each history at its anchor and generates the next 1–20 events autoregressively, comparing them with the observed continuation; optional explanation of the prediction at the anchor (the first step). | `generations.parquet`, `generation_metrics.json`, `generation_*` figures, optional `token_attributions.parquet` and `explainability/` |
 | **04** `tracehr-embed` | Extracts a patient embedding at the anchor, or along a time grid to obtain embedding trajectories. | `anchor_embeddings.parquet`, `embedding_extraction_meta.json` |
-| **05** `tracehr-outcome` | Predicts outcomes from frozen embeddings and compares six models with cross-validation and on the test set: demographics only; embeddings with and without demographics, each with a linear model and with XGBoost; and bag-of-words with demographics in XGBoost. | `outcome_summary.json`, `downstream_metrics.json`, `downstream_embeddings.parquet`, ROC/PR and other plots |
-| **06** `tracehr-finetune` | Fine-tunes the model with a task-specific head (binary, multiclass, regression or survival), training the head only, the full model, or both in two phases; optional attribution. | `best_model.pt`, `test_metrics.json`, `test_eval`,`training_curves`,`predictions.parquet`, optional `token_attributions.parquet` and `explainability/`|
+| **05** `tracehr-outcome` | Predicts outcomes from frozen embeddings and compares six models with cross-validation and on the test set: demographics only; embeddings with and without demographics, each with a linear model and with XGBoost; and bag-of-words with demographics in XGBoost. | `outcome_summary.json`, `downstream_metrics.json`, `downstream_test_predictions.parquet`, `downstream_embeddings.parquet`, ROC/PR and other plots |
+| **06** `tracehr-finetune` | Fine-tunes the model with a task-specific head (binary, multiclass, regression or survival), training the head only, the full model, or both in two phases; explains the test predictions (on by default). | `best_model.pt`, `test_metrics.json`, `test_eval` and `training_curves` figures, `predictions.parquet`, `token_attributions.parquet`, `explainability/` |
 
 **Anchors.** Pipelines 03–06 truncate each patient's history at the anchor time (minus
 `time_before_event` days), so that only information available at the prediction time is
 used. A patient may have several anchors. Whether an event recorded exactly at the anchor is
-retained is controlled by `remove_cutoff_token` (see the configuration templates).
+retained is controlled by `remove_cutoff_token`; all templates set it to `true`, which
+excludes the event.
+
+**Minimum history.** Pipelines 04–06 exclude anchors with fewer than `sequences.min_seq_len`
+events before the cutoff. This value is read from the pretrained checkpoint and cannot be set
+in their configurations.
+
+**Patient-level outputs.** The embeddings, generations, predictions and
+`token_attributions.parquet` contain patient-level data and should be stored with appropriate
+access controls. The summaries in `explainability/` are aggregates of at least five patients.
 
 **Programmatic use.** Each pipeline can also be run as a Python module or called from
 Python:
@@ -222,9 +234,10 @@ src/tracehr/
 ├── dataset/        MEDS reader, vocabulary, windowing, streaming datasets
 ├── ntp_model/      the transformer: attention, RoPE, Time2Vec, token objectives
 ├── training/       training loop and validation
-├── generation/     evaluation, generation, attribution
+├── generation/     evaluation and generation
 ├── probing/        embedding extraction, outcome models and baselines
-├── finetuning/     task heads, survival analysis, interpretability
+├── finetuning/     task heads, fine-tuning loop, survival analysis
+├── explainability/ attribution methods, cohort summaries of the explanations
 └── pipelines/      entry points of the six pipelines
 pyproject.toml      package metadata, dependencies and command-line entry points
 README.md           this document
@@ -327,7 +340,7 @@ Alternatively:
   author  = {Aktypi, Foteini},
   title   = {{TracEHR}: Autoregressive Transformer Training \& Inference for Electronic Health Records},
   year    = {2026},
-  version = {0.2.0},
+  version = {0.3.0},
   url     = {https://github.com/RasmussenLab/tracehr},
   note    = {Rasmussen Group, Novo Nordisk Foundation Center for Basic Metabolic Research (CBMR), University of Copenhagen}
 }

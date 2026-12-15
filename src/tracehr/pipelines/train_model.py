@@ -10,6 +10,8 @@ from data.model_checkpoint_path, else from <output_dir>/latest.pt when it exists
 import argparse
 import json
 import math
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -53,9 +55,15 @@ from tracehr.training.resume import (
 )
 from tracehr.training.runtime import (
     count_params,
+    format_duration,
+    labelled,
     prune_epoch_checkpoints,
     resolve_device,
+    run_footer,
+    run_header,
+    section,
     set_seed,
+    warn,
 )
 from tracehr.training.validation import validate
 
@@ -165,23 +173,21 @@ def _load_or_build_vocab(data_cfg: dict, seq_cfg: dict, cols: dict, type_col: st
     # Rebuilt when it lacks the type mapping (types in use) or the front block
     stoi, itos, stats = load_vocab(str(vocab_path))
     if type_col is not None and not stats.get("type_to_id"):
-        print("Vocabulary is missing stable type_to_id mapping; rebuilding vocabulary.")
+        labelled("Vocabulary", f"{vocab_path} has no type_to_id mapping; rebuilding it")
         return _build_training_vocab(data_cfg, seq_cfg, cols, type_col)
     if "preamble_slots" not in stats:
-        print("Vocabulary predates MEDS input (it records no front block); rebuilding vocabulary.")
+        labelled("Vocabulary", f"{vocab_path} predates MEDS input (it records no front block); rebuilding it")
         return _build_training_vocab(data_cfg, seq_cfg, cols, type_col)
     return stoi, itos, stats
 
 
-def _set_t2e_exclude_ids(model_cfg: dict, stoi: dict, stats: dict, t2e_weight: float) -> None:
+def _set_t2e_exclude_ids(model_cfg: dict, stoi: dict, stats: dict) -> None:
     """Write model.t2e_exclude_ids. The competing-risk sum contains only tokens that can occur
     as real future events. Sex and static tokens are reinserted as front-block attributes and
     are never prediction targets, so allowing them into the rate would create an
     unsupervised auxiliary hazard."""
     model_cfg["t2e_exclude_ids"] = resolve_t2e_exclude_ids(
         stoi, extra_ids=[*stats.get("sex_token_ids", ()), *stats.get("static_token_ids", ())])
-    print(f"[t2e] weight={t2e_weight:g}: coupled time_deltas from time_age, "
-          f"excluded token ids: {model_cfg['t2e_exclude_ids']}")
 
 
 def _checked_preamble(model_cfg: dict, seq_cfg: dict, stats: dict):
@@ -207,16 +213,19 @@ def _load_event_times(data_cfg: dict, cols: dict, t2e_pred: bool):
     fixed. Every patient's rows are checked once here; each reader leaves out the rows and
     patients that fail and computes time_age and time_abs from the timestamps.
     """
-    print("[time] times are resolved to the minute: T2E same-minute interval, fastest Age-RoPE "
-          "rotation (1 rad per minute), Time2Vec daily cycle")
     event_times = load_event_times(data_cfg["parquet_path"], cols, data_cfg["vocab_path"])
     for split, ids_key in (("train", "train_ids"), ("val", "val_ids")):
         n_patients, n_rows = count_rows(data_cfg["parquet_path"], event_times, cols["id_col"],
                                         cols["tok_col"], load_patient_id_filter(data_cfg[ids_key]))
-        print(f"  {split} split ({data_cfg[ids_key]}): {n_patients:,} patients, {n_rows:,} rows")
+        labelled(f"  {split}", f"{n_patients:,} patients, {n_rows:,} rows ({data_cfg[ids_key]})")
+    # DAYS CONTRACT: time_age, time_abs and the T2E gaps are in DAYS (computed from the
+    # timestamps), and predicted gaps are returned in DAYS. Only the T2E rate the network
+    # outputs is per year (DAYS_PER_YEAR, ntp_transformer.py); the loss does not depend on it.
+    labelled("Times", "days, computed from the timestamps and resolved to the minute (T2E "
+                      "same-minute interval, fastest Age-RoPE rotation, Time2Vec daily cycle)")
     if t2e_pred:
-        print("[t2e] gaps scored by their interval under a piecewise-constant hazard: "
-              + ", ".join(T2E_INTERVAL_NAMES))
+        labelled("T2E gaps", "scored by their interval under a piecewise-constant hazard: "
+                             + ", ".join(T2E_INTERVAL_NAMES))
     return event_times
 
 
@@ -268,9 +277,9 @@ def _window_store_datasets(config: dict, cols: dict, time_abs_col, type_col, pre
                 uses_types=type_col is not None,
             )
             if mismatch is None:
-                print(f"[windows] {npz_path} matches the training config, reusing it.")
+                labelled("Window store", f"{npz_path} matches the training config, reusing it")
                 continue
-            print(f"[windows] {npz_path} is stale ({mismatch}); regenerating.")
+            labelled("Window store", f"{npz_path} is stale ({mismatch}); regenerating it")
         create_sequence_windows(output_path=str(npz_path), ids_path=data_cfg[ids_key], **geometry)
     train_dataset = NTPDataset(
         data_cfg["train_npz"], compute_time_deltas=t2e_pred,
@@ -303,7 +312,6 @@ def _streaming_datasets(config: dict, cols: dict, time_abs_col, type_col, event_
         seed=config["training"]["seed"],
         event_times=event_times,
     )
-    print("Streaming the windows from the MEDS input on the fly (no window store).")
     train_dataset = RawStreamingNTPDataset(
         ids_path=data_cfg["train_ids"],
         shuffle_buffer_windows=data_cfg.get("shuffle_buffer_windows", 8192),
@@ -364,12 +372,9 @@ def _build_model(model_cfg: dict, vocab_size: int, num_types: int, stoi: dict, t
     if rope_needs_age and "time_age" in probe:
         vmax = float(probe["time_age"][attn_mask].max())
         if vmax > rope_time_max_days / 2:
-            print("\n" + "!" * 78)
-            print(f"!! WARNING: max time_age in the first batch is {vmax:.0f} days, beyond the "
-                  f"{rope_time_max_days / 2:.0f}-day span")
-            print("!! the Age-RoPE ladder is pinned for. The slowest rotation wraps, so long "
-                  "gaps stop being decodable.")
-            print("!" * 78 + "\n")
+            warn("rope", f"max time_age in the first batch is {vmax:.0f} days, beyond the "
+                         f"{rope_time_max_days / 2:.0f}-day span the Age-RoPE ladder is pinned for. "
+                         f"The slowest rotation wraps, so long gaps stop being decodable.")
 
     model = NTPTransformer(
         vocab_size=vocab_size,
@@ -395,17 +400,23 @@ def _build_model(model_cfg: dict, vocab_size: int, num_types: int, stoi: dict, t
         loss_mode=loss_mode,
         t2e_exclude_ids=model_cfg.get("t2e_exclude_ids"),
     ).to(device)
+    labelled("Parameters", f"{count_params(model):,}")
+    labelled("Inputs", "token, " + ", ".join(
+        f"{name} {'on' if model_cfg[key] else 'off'}" for name, key in
+        (("time_age", "use_time_age"), ("time_abs", "use_time_abs"), ("type", "use_type")))
+        + (f" ({num_types} types)" if model_cfg["use_type"] else ""))
+    labelled("RoPE", model.rope_summary())
+    labelled("Time2Vec", model.time2vec_summary())
+    labelled("Loss", model.loss_summary())
     # T2E gap distribution: fit the interval offsets to the probe batch's interval shares
     # before any training step, so neither the token logits nor the trunk has to move to set it.
     # The probe is deterministic here: the global RNG was restored after it.
     if model.t2e_pred:
-        print(model.calibrate_t2e_interval_offsets(
+        labelled("T2E", f"weight {t2e_weight:g}, a fixed multiplier (loss = token + weight x gap; "
+                        f"the epoch lines' ratio shows the balance); {len(model_cfg['t2e_exclude_ids'])} "
+                        f"token ids never in the event rate (special, sex and static)")
+        labelled("T2E offsets", model.calibrate_t2e_interval_offsets(
             {k: v.to(device) for k, v in probe.items() if isinstance(v, torch.Tensor)}))
-
-    print(f"Model parameters: {count_params(model):,}")
-    print(model.rope_summary())
-    print(model.time2vec_summary())
-    print(model.loss_summary())
     return model
 
 
@@ -464,8 +475,8 @@ def _build_scheduler(optimizer, total_steps: int, training_cfg: dict):
     warmup_cfg = int(training_cfg.get("warmup_steps", 0))
     warmup_steps = min(warmup_cfg, max(total_steps - 1, 0))
     if lr_kind in ("linear", "cosine") and warmup_steps < warmup_cfg:
-        print(f"[lr] WARNING: warmup_steps shortened to {warmup_steps} to fit the "
-              f"{total_steps} optimizer steps of this phase")
+        warn("lr", f"warmup_steps shortened to {warmup_steps} to fit the "
+                   f"{total_steps} optimizer steps of this phase")
     if lr_kind == "linear":
         decay = torch.optim.lr_scheduler.LinearLR(
             optimizer, start_factor=1.0, end_factor=0.1, total_iters=total_steps - warmup_steps)
@@ -496,12 +507,12 @@ def _build_run_scheduler(optimizer, state: _RunState, steps_per_epoch: int, num_
                                    warmup_steps, steps_per_epoch * (num_epochs - state.schedule_start),
                                    state.schedule_start, num_epochs)
     if state.new_phase:
-        print(f"[lr] {state.new_phase}: new phase from epoch {state.start_epoch}, warming up "
-              f"again (Adam state kept from the checkpoint). {lr_plan}")
+        labelled("Schedule", f"{state.new_phase}: new phase from epoch {state.start_epoch}, warming "
+                             f"up again (Adam state kept from the checkpoint). {lr_plan}")
     else:
         unused = (" (warmup_steps unused)" if scheduler is None
                   and int(training_cfg.get("warmup_steps", 0)) > 0 else "")
-        print(f"[lr] {lr_plan}{unused}")
+        labelled("Schedule", f"{lr_plan}{unused}")
     return scheduler
 
 
@@ -520,9 +531,9 @@ def _selection_metric(model: NTPTransformer, t2e_pred: bool) -> str:
         selection_metric = "val_ce+t2e"
     else:
         selection_metric = "perplexity"
-    print(f"[checkpoint] best_model.pt = epoch with the lowest {selection_metric}"
-          + ("" if selection_metric == "val_loss" else
-             f" ({model.config.loss_mode} is not a cross-entropy; its loss is not used for selection)"))
+    labelled("Best model", f"the epoch with the lowest {selection_metric}"
+             + ("" if selection_metric == "val_loss" else
+                f" ({model.config.loss_mode} is not a cross-entropy; its loss is not used for selection)"))
     return selection_metric
 
 
@@ -549,13 +560,11 @@ def _start_or_resume(resume_path, *, config: dict, cols: dict, stoi: dict, event
     data) starts a new LR phase (resume_lr_schedule); the best model is re-scored on the
     current validation data in _restore_from_checkpoint, once the model is built.
     """
-    if resume_path is None:
-        print("\n" + "=" * 80 + "\nNO CHECKPOINT TO RESUME FROM - TRAINING FROM SCRATCH\n" + "=" * 80)
+    if resume_path is None:   # resolve_resume_checkpoint already said so
         return _RunState(history_path=save_dir / "training_history.json")
 
     data_cfg = config["data"]
     num_epochs = config["training"]["num_epochs"]
-    print(f"Resuming from checkpoint: {resume_path}")
     ckpt = torch.load(resume_path, map_location=device, weights_only=False)
     check_training_resume(ckpt, resume_path, model_config=model.config,
                           selection_metric=selection_metric, config=config, vocab_fp=vocab_fp,
@@ -564,11 +573,8 @@ def _start_or_resume(resume_path, *, config: dict, cols: dict, stoi: dict, event
                       start_epoch=ckpt['epoch'], best_val_select=ckpt['best_val_select'],
                       best_epoch=ckpt['best_epoch'], data_changes=list(ckpt['data_changes']),
                       ckpt=ckpt)
-    print(f"Resuming from epoch {state.start_epoch}, best {selection_metric}: "
-          f"{state.best_val_select:.4f} (epoch {state.best_epoch})")
-    print(f"Checkpoint config: {ckpt.get('config', {})}")
-    if state.history_path.is_file():
-        print(f"Checkpoint training history path found: {state.history_path}")
+    labelled("Resume", f"{resume_path}: from epoch {state.start_epoch}, best {selection_metric} "
+                       f"{state.best_val_select:.4f} (epoch {state.best_epoch})")
     # Exit if training already complete
     if state.start_epoch >= num_epochs:
         print(f"Training already complete ({state.start_epoch}/{num_epochs} epochs; num_epochs is "
@@ -658,7 +664,7 @@ def _load_history(history_path: Path, start_epoch: int) -> dict:
             default = {} if key.endswith("_loss_diags") else 0.0
             history[key] = (prev_history.get(key, []) + [default] * start_epoch)[:start_epoch]
         history["all_batch_losses"] = prev_history.get('all_batch_losses', [])[:start_epoch]
-        print(f"Loaded training history: {len(history['train_losses'])} previous epochs")
+        labelled("History", f"{len(history['train_losses'])} previous epoch(s) from {history_path}")
     return history
 
 
@@ -679,23 +685,27 @@ def _record_epoch(history: dict, train_loss: float, batch_losses: list, train_me
     history["val_loss_diags"].append(val_metrics.get('loss_diag', {}))
 
 
-def _print_epoch(train_loss: float, train_metrics: dict, val_metrics: dict, val_select: float,
-                 selection_metric: str, model_cfg: dict) -> None:
-    """The epoch's one-line summary, then the objective's diagnostics when it reports any."""
-    print(f"Train loss: {train_loss:.4f} "
-          f"(token: {train_metrics.get('token_loss', 0):.4f}, "
-          f"t2e: {train_metrics.get('t2e_loss', 0):.4f} * {model_cfg.get('t2e_weight', 0):.6f} "
-          f"= {train_metrics.get('weighted_t2e_loss', 0):.4f}, "
-          f"ratio: {train_metrics.get('t2e_to_token_ratio', 0):.4f}), "
-          f"Val loss: {val_metrics['loss']:.4f} "
-          f"(token: {val_metrics.get('token_loss', 0):.4f}, "
-          f"t2e: {val_metrics.get('t2e_loss', 0):.4f} * {model_cfg.get('t2e_weight', 0):.6f} "
-          f"= {val_metrics.get('weighted_t2e_loss', 0):.4f}, "
-          f"ratio: {val_metrics.get('t2e_to_token_ratio', 0):.4f}), "
-          f"Val PPL: {val_metrics['perplexity']:.2f}, "
-          f"Val Acc: {val_metrics['accuracy']:.4f}"
-          + (f", Selection ({selection_metric}): {val_select:.4f}"
-             if selection_metric == "val_ce+t2e" else ""))
+def _print_epoch(epoch: int, num_epochs: int, train_loss: float, train_metrics: dict,
+                 val_metrics: dict, val_select: float, selection_metric: str, model_cfg: dict,
+                 seconds: float, improved: bool) -> None:
+    """The epoch's one-line summary, then the objective's diagnostics when it reports any. The
+    T2E parts (gap loss x weight = weighted gap loss, and its ratio to the token loss) only
+    when T2E is on."""
+    weight = model_cfg.get("t2e_weight", 0)
+
+    def loss(name: str, total: float, metrics: dict) -> str:
+        """One split's loss, with its token and T2E parts when T2E is on."""
+        if not weight:
+            return f"{name} loss {total:.4f}"
+        return (f"{name} loss {total:.4f} (token {metrics.get('token_loss', 0):.4f}, t2e "
+                f"{metrics.get('t2e_loss', 0):.4f} x {weight:g} = {metrics.get('weighted_t2e_loss', 0):.4f}, "
+                f"ratio {metrics.get('t2e_to_token_ratio', 0):.4f})")
+
+    labelled(f"Epoch {epoch + 1}/{num_epochs}",
+             f"{loss('train', train_loss, train_metrics)} | {loss('val', val_metrics['loss'], val_metrics)}"
+             f"  ppl {val_metrics['perplexity']:.2f}  acc {val_metrics['accuracy']:.4f}"
+             + (f"  {selection_metric} {val_select:.4f}" if selection_metric != "val_loss" else "")
+             + f" | {format_duration(seconds)}" + (" | best, saved" if improved else ""))
     # Whatever the objective reported this epoch, named by the objective itself.
     # Absent for plain cross-entropy, so nothing is printed.
     if val_metrics.get("loss_diag"):
@@ -704,15 +714,13 @@ def _print_epoch(train_loss: float, train_metrics: dict, val_metrics: dict, val_
 
 
 def _save_epoch(checkpoint: dict, history: dict, state: _RunState, *, improved: bool,
-                selection_metric: str, val_select: float, epoch: int, save_dir: Path,
-                config: dict) -> None:
+                selection_metric: str, epoch: int, save_dir: Path, config: dict) -> None:
     """Write one epoch's outputs: best_model.pt when it improved, latest.pt (for a robust
     resume), training_history.json and the plots (every epoch, so an interrupted run can still
     be analyzed), and every save_every-th epoch an epoch_N.pt, keeping the keep_last_n most
     recent."""
     if improved:
         torch.save(checkpoint, save_dir / "best_model.pt")
-        print(f"Saved best model ({selection_metric}: {val_select:.4f})")
     torch.save(checkpoint, save_dir / "latest.pt")
 
     with open(save_dir / "training_history.json", 'w') as f:
@@ -742,6 +750,7 @@ def _save_epoch(checkpoint: dict, history: dict, state: _RunState, *, improved: 
 # ============================================================================ #
 def main(config_path: str):
     """Train, or resume training, the model described by the yaml at config_path."""
+    start = run_header("01 train_model", config_path)
     with open(config_path) as f:
         config = yaml.safe_load(f)
 
@@ -768,22 +777,23 @@ def main(config_path: str):
         raise ValueError(f"data.mode must be one of {sorted(valid_modes)}, got {mode!r}.")
 
     device = torch.device(resolve_device(config["hardware"]["device"]))
-    print(f"Using device: {device}")
+    labelled("Device", device)
     set_seed(config["training"]["seed"])
     save_dir = Path(data_cfg["output_dir"])
     save_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Vocabulary and data ───────────────────────────────────────────────────
+    section("Input")
     stoi, itos, stats = _load_or_build_vocab(data_cfg, seq_cfg, cols, type_col)
     vocab_size = len(stoi)
     num_types = stats.get("num_types", 0)   # may be set from the training data below (types in use)
-    print(f"Vocabulary size: {vocab_size}")
-    print(stats)
+    labelled("Vocabulary", f"{vocab_size:,} tokens ({len(stats.get('special_tokens', {}))} special) "
+                           f"in {data_cfg['vocab_path']}")
     # The resolved objective is reported by model.loss_summary() once the model exists,
     # rather than re-deriving its numbers from model_cfg here, so the report always shows
     # the settings the loss actually uses.
     if t2e_pred:
-        _set_t2e_exclude_ids(model_cfg, stoi, stats, t2e_weight)
+        _set_t2e_exclude_ids(model_cfg, stoi, stats)
     preamble = _checked_preamble(model_cfg, seq_cfg, stats)
     event_times = _load_event_times(data_cfg, cols, t2e_pred)
 
@@ -793,18 +803,17 @@ def main(config_path: str):
     else:
         train_dataset, val_dataset, num_types = _streaming_datasets(
             config, cols, time_abs_col, type_col, event_times, t2e_pred, num_types)
-    print(f"Number of types: {num_types}")
-    print(f"Train windows: {len(train_dataset)}, Val windows: {len(val_dataset)}")
+    window_start = time.perf_counter()
+    n_train, n_val = len(train_dataset), len(val_dataset)
+    labelled("Windows", f"{n_train:,} train, {n_val:,} val ("
+             + ("window stores" if mode == "save_intermediate" else "streamed from the MEDS input")
+             + f"; counted in {format_duration(time.perf_counter() - window_start)})")
     # Only map-style window stores are shuffled by the loader; streaming shuffles in its buffer
     train_loader = _make_loader(train_dataset, config, shuffle=mode == "save_intermediate")
     val_loader = _make_loader(val_dataset, config, shuffle=False)
 
     # ── Model, optimizer and schedule ─────────────────────────────────────────
-    # DAYS CONTRACT: time_age, time_abs and the T2E waiting times are in DAYS (computed from
-    # the timestamps), and predicted waiting times are returned in DAYS. Only the T2E rate the
-    # network outputs is per year (DAYS_PER_YEAR, ntp_transformer.py); the loss does not depend on it.
-    print("[time] time_age, time_abs and the t2e waiting times are in DAYS, computed from the "
-          "timestamps")
+    section("Model")
     model = _build_model(model_cfg, vocab_size, num_types, stoi, t2e_weight, loss_mode,
                          train_loader, device)
     optimizer = _build_optimizer(model, config, device)
@@ -836,15 +845,13 @@ def main(config_path: str):
                                  device=device)
 
     # T2E weight is applied AS-IS (no auto-calibration): loss = token + weight * t2e.
-    # Tune it using the t2e/token ratio printed every epoch.
-    if t2e_pred:
-        print(f"[t2e] weight={model.t2e_weight} applied as a fixed multiplier "
-              f"(watch t2e_to_token_ratio in the epoch logs to rebalance)")
+    # Tune it using the t2e/token ratio printed every epoch (the Model section's T2E line).
 
     # ── Training loop ─────────────────────────────────────────────────────────
+    section("Training")
     history = _load_history(state.history_path, state.start_epoch)
     for epoch in range(state.start_epoch, num_epochs):
-        print(f"Epoch {epoch+1}/{num_epochs}")
+        epoch_start = time.perf_counter()
         # Train one epoch (scheduler is stepped per optimizer step inside)
         train_loss, batch_losses, train_metrics = train_one_epoch(
             model=model,
@@ -863,9 +870,9 @@ def main(config_path: str):
         val_metrics = validate(model, val_loader, device)
         val_select = _selection_value(selection_metric, val_metrics)
         _record_epoch(history, train_loss, batch_losses, train_metrics, val_metrics, val_select)
-        _print_epoch(train_loss, train_metrics, val_metrics, val_select, selection_metric, model_cfg)
-
         improved = val_select < state.best_val_select
+        _print_epoch(epoch, num_epochs, train_loss, train_metrics, val_metrics, val_select,
+                     selection_metric, model_cfg, time.perf_counter() - epoch_start, improved)
         if improved:
             state.best_val_select = val_select
             state.best_epoch = epoch + 1
@@ -891,10 +898,11 @@ def main(config_path: str):
             'data_changes': state.data_changes,
         }
         _save_epoch(checkpoint, history, state, improved=improved,
-                    selection_metric=selection_metric, val_select=val_select, epoch=epoch,
-                    save_dir=save_dir, config=config)
+                    selection_metric=selection_metric, epoch=epoch, save_dir=save_dir,
+                    config=config)
 
-    print("Training completed!")
+    run_footer(start, f"best epoch {state.best_epoch} ({selection_metric} {state.best_val_select:.4f}) "
+                      f"-> best_model.pt; checkpoints, training_history.json and plots in {save_dir}")
 
 
 def cli():
@@ -902,6 +910,7 @@ def cli():
     parser = argparse.ArgumentParser(description="Pretrain an NTPTransformer on next-token prediction from MEDS input.")
     parser.add_argument("--config", type=str, required=True, help="Path to training configuration file")
     args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)   # every line reaches a job log when printed
     main(args.config)
 
 

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from ..dataset.vocabulary import load_vocab, vocabulary_fingerprint
+from ..training.runtime import warn
 from ..ntp_model.config import NTPTransformerConfig
 from ..ntp_model.ntp_transformer import NTPTransformer
 from ..training.runtime import resolve_device
@@ -66,9 +67,9 @@ def check_vocab_fingerprint(checkpoint: dict, expected: str, checkpoint_path, vo
     """
     saved = checkpoint.get("vocab_fingerprint")
     if saved is None:
-        print(f"[checkpoint] WARNING: {checkpoint_path} has no vocab_fingerprint (saved before "
-              f"checkpoints recorded one), so only the vocabulary size can be checked, not that "
-              f"{vocab_path} is the vocabulary the model was trained on.")
+        warn("checkpoint", f"{checkpoint_path} has no vocab_fingerprint (saved before "
+                           f"checkpoints recorded one), so only the vocabulary size can be checked, not that "
+                           f"{vocab_path} is the vocabulary the model was trained on.")
     elif saved != expected:
         trained_with = ((checkpoint.get("config") or {}).get("data") or {}).get("vocab_path")
         raise ValueError(
@@ -111,5 +112,3 @@ def save_metrics(metrics: dict[str, float], output_path: str) -> None:
 
     with open(output_path, 'w') as f:
         json.dump(json_safe(metrics), f, indent=2)
-
-    print(f"Metrics saved to {output_path}")

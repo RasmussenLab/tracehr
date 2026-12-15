@@ -207,6 +207,9 @@ def analyze_token_embeddings(model, vocab_path: str, parquet_path: str, output_d
 
     with open(output_dir / "token_metrics.json", "w") as f:
         json.dump(metrics, f, indent=2)
-    print(f"[token-analysis] {len(ids)} tokens: purity@{k}={purity:.3f}, "
-          f"silhouette={silhouette}, norm~freq spearman={spearman} -> {output_dir}")
+    def fmt(value):
+        """A metric to 4 decimals, or n/a where it cannot be computed."""
+        return "n/a" if value is None else f"{value:.4f}"
+    print(f"[token-analysis] {len(ids)} tokens: purity@{k} {purity:.4f}, silhouette "
+          f"{fmt(silhouette)}, norm~freq spearman {fmt(spearman)}")
     return metrics

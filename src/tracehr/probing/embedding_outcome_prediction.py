@@ -26,6 +26,7 @@ from ..dataset.cohort import (
 from ..dataset.column_mapping import enabled_col, resolve_anchor_columns
 from ..dataset.vocabulary import load_vocab, vocab_fingerprint
 from ..finetuning.survival_core import detect_survival_task
+from ..training.runtime import labelled, section
 from .anchor_embeddings import extract_anchor_embeddings
 from .anchor_windows import (
     anchor_fingerprint,
@@ -135,8 +136,8 @@ def check_split_labels(anchors: pd.DataFrame, acols: dict[str, str | None],
         n_patients = ids.nunique()
         n_pos = ids[y == 1].nunique()
         n_neg = ids[y != 1].nunique()
-        print(f"[downstream] split '{name}': {len(y)} anchors from {n_patients} patients; "
-              f"patients {label}={n_pos}"
+        print(f"[downstream] split '{name}': {len(y):,} anchors from {n_patients:,} patients; "
+              f"patients {label}={n_pos:,}"
               f"{'' if task == 'survival' else f', negative={n_neg}'}")
         if len(y) == 0:
             raise ValueError(
@@ -158,8 +159,8 @@ def _load_outcomes(opath: str, name: str, config: dict, split_by_pid: dict, even
     read once and its task resolved and checked against the splits - all before the
     expensive embedding extraction."""
     # Validates this outcomes file's schema (id, anchor age, target) up front
+    section(f"Outcomes file: {name}")
     acols = resolve_anchor_columns(config, parquet_path=opath, require_target=True)
-    print(f"\n===== Downstream outcome prediction: {name} =====")
     # Naming anchor_columns.censor_timestamp_col is what selects survival: the
     # two-column label cannot be autodetected from target values alone. Without it the
     # task is autodetected below (binary or regression).
@@ -311,7 +312,7 @@ def run_downstream_stage(model, dcfg: dict, config: dict, *, raw_parquet: str,
                 dcfg, common, anchors, acols, name, odir, split_by_pid, model, vocab_path,
                 event_times=event_times)
 
-        print(f"Extracting anchor embeddings (pooling={common['pooling']}) ...")
+        labelled("Embeddings", f"extracting at the anchors (pooling={common['pooling']})")
         emb_df = extract_anchor_embeddings(
             anchors=anchors, patient_ids=None, split_name=None, split_by_pid=split_by_pid,
             windows_dir=windows_dir, event_times=event_times, **common)
@@ -322,7 +323,7 @@ def run_downstream_stage(model, dcfg: dict, config: dict, *, raw_parquet: str,
         # except the model itself describes the run, which is exactly what the sidecar is for.
         write_extraction_meta(odir, emb_df, outcomes_path=opath,
                               **{k: v for k, v in common.items() if k != "model"})
-        print(f"Saved embeddings to {emb_path} ({len(emb_df)} rows)")
+        labelled("  saved", f"{len(emb_df):,} rows -> {emb_path.name}")
 
         # Window-artifact specials are never bag-of-words features; <UNK> is one (see above).
         all_results[name] = run_downstream_comparison(emb_df, str(odir), vocab_size, special_ids,
@@ -330,7 +331,6 @@ def run_downstream_stage(model, dcfg: dict, config: dict, *, raw_parquet: str,
                                                      random_state=random_state,
                                                      id_col=cols["id_col"])
         all_tasks[name] = task
-        print(f"Downstream results saved to {odir}")
     return all_results, all_tasks
 
 

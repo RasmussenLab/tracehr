@@ -50,7 +50,7 @@ model:
   dropout: 0.1 # dropout rate
   # token representations
   use_time_age: false # whether to use age time embeddings (time_age: days since the birth)
-  use_time_abs: false # whether to use absolute time embeddings (time_abs: days since EARLIEST_TIMESTAMP, duckdb_stream.py)
+  use_time_abs: false # whether to use absolute time embeddings (time_abs: days since EARLIEST_TIMESTAMP, src/tracehr/dataset/meds_reader.py)
   use_type: false # whether to use type embeddings
   window_overlap: 20 # 0-100 - the overlap between windows of the same patient for training 0 - 99
   time_fourier_dims: 16 # number of sin/cos frequency pairs in the time embeddings

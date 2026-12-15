@@ -2,7 +2,7 @@
 """The cross-validation loops of pipeline 05's six arms: one for the scikit-learn-style
 learners and one for XGBoost, shared by the binary, regression and survival tasks
 (ml_classification, ml_regression and ml_survival supply the splitter, the labels and
-the metric). Every arm prints the same lines and reports the same metrics per fold.
+the metric). Every arm prints the same one line and reports the same metrics per fold.
 
 How the XGBoost loop picks a boosting-round count:
 
@@ -123,17 +123,16 @@ def fit_with_tuned_rounds(
     return booster, rounds
 
 
-def print_cv_header(model_name: str, n_folds: int) -> None:
-    """The banner every cross-validation run opens with."""
-    print(f"\n{'='*60}")
-    print(f"Cross-validating {model_name} ({n_folds}-fold)...")
-    print(f"{'='*60}")
-
-
-def _print_cv_summary(cv_metrics: dict[str, list[float]]) -> None:
-    """Print each cross-validation metric as its mean ± std over the folds."""
-    for metric_name, values in cv_metrics.items():
-        print(f"  CV {metric_name}: {np.mean(values):.4f} ± {np.std(values):.4f}")
+def _print_cv_line(model_name: str, cv_metrics: dict[str, list[float]], headline: tuple[str, str],
+                   rounds: int | None = None) -> None:
+    """Print one arm's cross-validation as one line: the headline metric's mean ± std over the
+    folds, its value on every fold and, for XGBoost, the round count of the final refit. The
+    other metrics are in the arm's results (downstream_metrics.json)."""
+    key, label = headline
+    values = cv_metrics[key]
+    print(f"{model_name:<30}CV {label} {np.mean(values):.4f} ± {np.std(values):.4f} "
+          f"(folds {' '.join(f'{v:.3f}' for v in values)})"
+          + (f" {rounds} rounds" if rounds is not None else ""))
 
 
 def cross_validate_sklearn(
@@ -155,13 +154,11 @@ def cross_validate_sklearn(
     folds yields (train_idx, val_idx) pairs. Each fold fits a clone of est (on standardized
     features when scale_features, the scaler fit on the fold's training rows only), scores
     the held-out rows with predict(est, X) and keeps fold_metrics(y_val, prediction)[k] for
-    every k in metric_keys. headline = (metric key, label) names the per-fold line. Returns
-    (refit estimator, its scaler or None, {metric: [one value per fold]}). The caller prints
-    the header (print_cv_header) first.
+    every k in metric_keys. headline = (metric key, label) names the metric of the arm's
+    printed line. Returns (refit estimator, its scaler or None, {metric: [one value per fold]}).
     """
     cv_metrics = {k: [] for k in metric_keys}
-    key, label = headline
-    for fold_idx, (train_idx, val_idx) in enumerate(folds):
+    for train_idx, val_idx in folds:
         X_tr, X_v = X[train_idx], X[val_idx]
         y_tr, y_v = y[train_idx], y[val_idx]
 
@@ -177,12 +174,9 @@ def cross_validate_sklearn(
         for k in metric_keys:
             cv_metrics[k].append(scores[k])
 
-        print(f"  Fold {fold_idx+1}/{n_folds}: {label}={cv_metrics[key][-1]:.4f}")
-
-    _print_cv_summary(cv_metrics)
+    _print_cv_line(model_name, cv_metrics, headline)
 
     # Refit on ALL training data
-    print(f"\n  Refitting {model_name} on all {len(y)} training samples...")
     scaler = None
     X_final = X
     if scale_features:
@@ -202,6 +196,7 @@ def cross_validate_xgboost(
     params: dict,
     folds: Iterable,
     *,
+    model_name: str,
     stratify: np.ndarray | None,
     fold_metrics: Callable,
     metric_keys: Sequence[str],
@@ -220,14 +215,13 @@ def cross_validate_xgboost(
     fold trains with fit_with_tuned_rounds, so no scored row ever chooses its own stopping
     point. The refit round count is floored at 1: a median
     of 0 would build a tree-less booster that predicts a constant and crashes SHAP's
-    TreeExplainer. Returns (booster, {metric: [one value per fold]}). The caller prints the
-    header (print_cv_header) and prepares params first.
+    TreeExplainer. model_name and headline name the arm's printed line. Returns (booster,
+    {metric: [one value per fold]}). The caller prepares params first.
     """
     cv_metrics = {k: [] for k in metric_keys}
-    key, label = headline
     fold_rounds = []
 
-    for fold_idx, (train_idx, val_idx) in enumerate(folds):
+    for train_idx, val_idx in folds:
         X_tr, X_v = X[train_idx], X[val_idx]
 
         dval = xgb.DMatrix(X_v, label=labels[val_idx])
@@ -246,14 +240,8 @@ def cross_validate_xgboost(
         for k in metric_keys:
             cv_metrics[k].append(scores[k])
 
-        print(f"  Fold {fold_idx+1}/{n_folds}: {label}={cv_metrics[key][-1]:.4f} "
-              f"(rounds={rounds})")
-
-    _print_cv_summary(cv_metrics)
-
     median_rounds = max(1, int(np.median(fold_rounds)))
-    print(f"\n  Refitting XGBoost on all {len(y)} samples "
-          f"(num_boost_round={median_rounds}, median of CV)...")
+    _print_cv_line(model_name, cv_metrics, headline, rounds=median_rounds)
 
     dtrain_all = xgb.DMatrix(X, label=labels)
     final_bst = xgb.train(

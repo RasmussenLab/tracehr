@@ -236,7 +236,7 @@ def validate_window_floor(min_seq_len: int, max_window: int) -> int:
 
     A floor wider than the window itself makes plan_windows drop every span, so every
     patient would plan zero windows and the failure would only surface as an empty
-    extraction far downstream. Both embedding pipelines (04, 05) check it once, up front,
+    extraction far downstream. Pipelines 04, 05 and 06 check it once, up front,
     against the model's own geometry; it fires only on a hand-assembled mismatch, since
     training built its windows from the same max_seq_len.
     """
